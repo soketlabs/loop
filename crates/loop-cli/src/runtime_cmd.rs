@@ -80,9 +80,10 @@ fn edge_options(
 /// Refuse a bad `--provider`/`--model` before the Runtime listens, with the
 /// same rules the terminal UI uses: both flags, or a `provider/id` or unique
 /// bare id in `--model`. A provider from settings.json may need a catalog
-/// refresh, so a name it defines is checked when a Session opens.
-fn check_default_model(
-    models: &loop_ai::Models,
+/// refresh, so a name it defines is checked when a Session opens; built-in
+/// dynamic presets with cold catalogs refresh on demand.
+async fn check_default_model(
+    globals: &loop_app_core::GlobalResources,
     custom_providers: &[String],
     subscriptions: &[String],
     provider: Option<&str>,
@@ -104,7 +105,8 @@ fn check_default_model(
     if named.is_some_and(|n| custom_providers.iter().any(|c| c == n)) {
         return Ok(());
     }
-    loop_app_core::model_selection::resolve_startup_model(models, None, provider, model)
+    globals.refresh_explicit_model(provider, model).await?;
+    loop_app_core::model_selection::resolve_startup_model(&globals.models, None, provider, model)
         .map(|_| ())
         .map_err(|error| error.context("invalid --provider/--model for `loop runtime start`"))
 }
@@ -384,7 +386,7 @@ pub async fn start(args: StartArgs) -> anyhow::Result<()> {
         .with_tool_lock(tool_lock);
     // Refused before the socket appears, not at the first new Session.
     check_default_model(
-        &globals.models,
+        &globals,
         &settings
             .providers
             .iter()
@@ -393,7 +395,8 @@ pub async fn start(args: StartArgs) -> anyhow::Result<()> {
         &loop_app_core::agents::subscription_ids(&agent_dir),
         args.provider.as_deref(),
         args.model.as_deref(),
-    )?;
+    )
+    .await?;
     let log = Arc::new(
         SqliteEventLog::open(&agent_dir)
             .await
@@ -1543,5 +1546,43 @@ mod limit_tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("runtime.maxActiveTurns"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn check_default_model_refreshes_cold_dynamic_preset() {
+        use loop_ai::providers::{custom_provider, CustomProviderConfig};
+        use loop_test_support::{FakeHttpServer, FakeResponse};
+        use std::sync::Arc;
+
+        let server = FakeHttpServer::start(|_| {
+            FakeResponse::json(r#"{"data":[{"id":"openai/gpt-4o-mini"}]}"#)
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let models = Arc::new(loop_ai::Models::create(Default::default()));
+        models.set_provider(custom_provider(CustomProviderConfig {
+            id: "openrouter".into(),
+            name: None,
+            base_url: format!("{}/v1", server.base_url()),
+            api_key_env: vec![],
+            models: vec![],
+            headers: None,
+        }));
+        let globals =
+            loop_app_core::GlobalResources::with_models(dir.path().into(), models).unwrap();
+
+        super::check_default_model(
+            &globals,
+            &[],
+            &[],
+            Some("openrouter"),
+            Some("openai/gpt-4o-mini"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            super::check_default_model(&globals, &[], &[], Some("openrouter"), Some("nope"))
+                .await
+                .is_err()
+        );
     }
 }

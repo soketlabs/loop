@@ -102,6 +102,68 @@ async fn explicit_custom_model_is_resolved_without_a_models_store() {
 }
 
 #[tokio::test]
+async fn explicit_builtin_dynamic_model_is_resolved_without_a_models_store() {
+    use loop_ai::providers::{custom_provider, CustomProviderConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let body = r#"{"data":[{"id":"openai/gpt-4o-mini"}]}"#;
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0; 512];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                req.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    for separate_flag in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let models = Arc::new(loop_ai::Models::create(Default::default()));
+        models.set_provider(custom_provider(CustomProviderConfig {
+            id: "openrouter".into(),
+            name: Some("OpenRouter".into()),
+            base_url: base_url.clone(),
+            api_key_env: vec![],
+            models: vec![],
+            headers: None,
+        }));
+        let factory = SessionFactory::new(Arc::new(
+            GlobalResources::with_models(dir.path().join("agent"), models).unwrap(),
+        ));
+        let mut options = opts(dir.path());
+        options.provider = separate_flag.then(|| "openrouter".into());
+        options.model = Some(if separate_flag {
+            "openai/gpt-4o-mini".into()
+        } else {
+            "openrouter/openai/gpt-4o-mini".into()
+        });
+        let workspace = factory.workspace(&options).await.unwrap();
+        let opened = factory.open(workspace.clone(), &options).await.unwrap();
+        let model = opened.harness.model().await.unwrap();
+        assert_eq!(
+            (model.provider.as_str(), model.id.as_str()),
+            ("openrouter", "openai/gpt-4o-mini")
+        );
+        if separate_flag {
+            options.model = Some("nope".into());
+            assert!(factory.open(workspace, &options).await.is_err());
+        }
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn factory_preserves_tools_prompt_permission_and_session() {
     let dir = tempfile::tempdir().unwrap();
     let factory = factory(&dir.path().join("agent"));
