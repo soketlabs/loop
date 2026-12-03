@@ -465,7 +465,7 @@ fn fuzzy_replace(original: &str, old_text: &str, new_text: &str) -> Result<Strin
                 }
             } else {
                 norm_buf.push(ch);
-                norm_to_orig.push(byte_idx);
+                norm_to_orig.resize(norm_buf.len(), byte_idx);
                 in_ws = false;
             }
         }
@@ -473,23 +473,15 @@ fn fuzzy_replace(original: &str, old_text: &str, new_text: &str) -> Result<Strin
 
         if let Some(norm_start) = norm_buf.find(&needle) {
             let norm_end = norm_start + needle.len();
-            let orig_start = norm_to_orig.get(norm_start).copied().unwrap_or(0);
-            // Find the original end: skip any trailing whitespace in the original that was
-            // collapsed during normalization.
-            let raw_orig_end = norm_to_orig
-                .get(norm_end)
-                .copied()
-                .unwrap_or(original.len());
-            let _orig_end = original[..raw_orig_end]
-                .trim_end()
-                .len()
-                .max(raw_orig_end.min(original.len()));
-
-            let mut out = String::with_capacity(original.len() + new_text.len());
-            out.push_str(&original[..orig_start]);
-            out.push_str(new_text);
-            out.push_str(&original[raw_orig_end..]);
-            return Ok(out);
+            if let (Some(&orig_start), Some(&orig_end)) =
+                (norm_to_orig.get(norm_start), norm_to_orig.get(norm_end))
+            {
+                let mut out = String::with_capacity(original.len() + new_text.len());
+                out.push_str(&original[..orig_start]);
+                out.push_str(new_text);
+                out.push_str(&original[orig_end..]);
+                return Ok(out);
+            }
         }
     }
 
@@ -818,5 +810,41 @@ mod via_link_tests {
             linked.details["targetPath"],
             json!(real.join("out/target.txt"))
         );
+    }
+}
+
+#[cfg(test)]
+mod fuzzy_replace_tests {
+    use super::fuzzy_replace;
+
+    #[test]
+    fn preserves_surrounding_code_with_multibyte_utf8() {
+        let cases = [
+            (
+                "// Note: “important” step → check value\nlet x =  1;\nfn keep() {}\n",
+                "let x = 1;",
+                "let x = 2;",
+                "// Note: “important” step → check value\nlet x = 2;\nfn keep() {}\n",
+            ),
+            (
+                "// 日本語のコメント日本語のコメント日本語のコメント\nfn keep() -> i32 { 42 }\nlet x =  1;\n",
+                "let x = 1;",
+                "let x = 2;",
+                "// 日本語のコメント日本語のコメント日本語のコメント\nfn keep() -> i32 { 42 }\nlet x = 2;\n",
+            ),
+            (
+                "// 🚀 café\nlet msg =\u{3000}\"héllo → 世界\";\nfn tail() {}\n",
+                "let msg = \"héllo → 世界\";",
+                "let msg = \"ok\";",
+                "// 🚀 café\nlet msg = \"ok\";\nfn tail() {}\n",
+            ),
+        ];
+
+        for (original, old_text, new_text, expected) in cases {
+            assert_eq!(
+                fuzzy_replace(original, old_text, new_text).unwrap(),
+                expected
+            );
+        }
     }
 }
