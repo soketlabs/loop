@@ -12,6 +12,7 @@ mod todo;
 pub mod web;
 pub mod web_backends;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -454,42 +455,45 @@ fn fuzzy_replace(original: &str, old_text: &str, new_text: &str) -> Result<Strin
     let needle: String = old_text.split_whitespace().collect::<Vec<_>>().join(" ");
     if !needle.is_empty() {
         let mut norm_buf = String::new();
-        let mut norm_to_orig: Vec<usize> = Vec::new();
+        // Keyed by byte offset into norm_buf, because that is what find()
+        // returns below. Pushing once per char made this char-indexed, so a
+        // single multibyte character anywhere earlier in the file shifted
+        // every later lookup and spliced over unrelated code.
+        let mut norm_to_orig: HashMap<usize, usize> = HashMap::new();
         let mut in_ws = true;
         for (byte_idx, ch) in original.char_indices() {
             if ch.is_whitespace() {
                 if !in_ws && !norm_buf.is_empty() {
+                    norm_to_orig.insert(norm_buf.len(), byte_idx);
                     norm_buf.push(' ');
-                    norm_to_orig.push(byte_idx);
                     in_ws = true;
                 }
             } else {
+                norm_to_orig.insert(norm_buf.len(), byte_idx);
                 norm_buf.push(ch);
-                norm_to_orig.push(byte_idx);
                 in_ws = false;
             }
         }
-        norm_to_orig.push(original.len());
+        norm_to_orig.insert(norm_buf.len(), original.len());
 
         if let Some(norm_start) = norm_buf.find(&needle) {
             let norm_end = norm_start + needle.len();
-            let orig_start = norm_to_orig.get(norm_start).copied().unwrap_or(0);
-            // Find the original end: skip any trailing whitespace in the original that was
-            // collapsed during normalization.
-            let raw_orig_end = norm_to_orig
-                .get(norm_end)
-                .copied()
-                .unwrap_or(original.len());
-            let _orig_end = original[..raw_orig_end]
-                .trim_end()
-                .len()
-                .max(raw_orig_end.min(original.len()));
-
-            let mut out = String::with_capacity(original.len() + new_text.len());
-            out.push_str(&original[..orig_start]);
-            out.push_str(new_text);
-            out.push_str(&original[raw_orig_end..]);
-            return Ok(out);
+            // A missing offset means the map and the match disagree about
+            // where this is. Defaulting to 0 spliced from the start of the
+            // file and returned Ok, so a wrong index became a wiped file;
+            // falling through to the strategies below is the honest answer.
+            if let (Some(orig_start), Some(orig_end)) = (
+                norm_to_orig.get(&norm_start).copied(),
+                norm_to_orig.get(&norm_end).copied(),
+            ) {
+                if orig_start <= orig_end && orig_end <= original.len() {
+                    let mut out = String::with_capacity(original.len() + new_text.len());
+                    out.push_str(&original[..orig_start]);
+                    out.push_str(new_text);
+                    out.push_str(&original[orig_end..]);
+                    return Ok(out);
+                }
+            }
         }
     }
 
