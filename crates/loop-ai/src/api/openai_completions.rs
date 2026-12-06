@@ -8,7 +8,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT
 use serde_json::{json, Value};
 
 use crate::api::detect_compat::resolve_compat;
-use crate::api::sse::{send_request, StreamFail};
+use crate::api::sse::{send_request, stream_error, StreamFail};
 use crate::api::transform_messages::transform_messages;
 use crate::auth::ModelAuth;
 use crate::models::ApiAdapter;
@@ -267,7 +267,7 @@ async fn run_stream(
 
     let mut event_stream = super::sse::tracked_events(response, &options);
     let mut completed = false;
-    loop {
+    let stream_failure = loop {
         let next = if let Some(token) = &cancel {
             tokio::select! {
                 biased;
@@ -283,26 +283,10 @@ async fn run_stream(
         } else {
             event_stream.next().await
         };
-        let Some(event) = next else { break };
+        let Some(event) = next else { break None };
         let event = match event {
             Ok(event) => event,
-            Err(error) => {
-                partial.stop_reason = StopReason::Error;
-                partial.error_message = Some(error);
-                close_open_blocks(
-                    &mut partial,
-                    &mut text_index,
-                    &mut thinking_index,
-                    &mut tool_map,
-                    &mut tool_args,
-                    &handle,
-                );
-                handle.push(AssistantMessageEvent::Error {
-                    reason: StopReason::Error,
-                    error: partial,
-                });
-                return Ok(());
-            }
+            Err(error) => break Some(error),
         };
         let data = event.data.trim();
         if data.is_empty() {
@@ -310,7 +294,7 @@ async fn run_stream(
         }
         if data == "[DONE]" {
             completed = true;
-            break;
+            break None;
         }
 
         let chunk: Value = match serde_json::from_str(data) {
@@ -334,9 +318,27 @@ async fn run_stream(
 
         let choices = chunk
             .get("choices")
-            .and_then(|c| c.as_array())
-            .cloned()
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
             .unwrap_or_default();
+        let error = &chunk["error"];
+        let error_finish = choices
+            .iter()
+            .any(|choice| choice["finish_reason"] == "error");
+        if !error.is_null() || error_finish {
+            partial.raw_stop_reason = error_finish.then(|| "error".into());
+            let detail = error["message"]
+                .as_str()
+                .or_else(|| error.as_str())
+                .map(str::trim)
+                .filter(|detail| !detail.is_empty())
+                .unwrap_or("the response failed");
+            let message = match error["code"].as_u64() {
+                Some(status @ 400..=599) => stream_error(status as u16, detail),
+                _ => format!("model stream error: {detail}"),
+            };
+            break Some(message);
+        }
 
         for choice in choices {
             if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
@@ -493,15 +495,18 @@ async fn run_stream(
                 }
             }
         }
-    }
+    };
 
-    if !completed && finish_reason.is_none()
-        || tool_args
-            .values()
-            .any(|raw| serde_json::from_str::<Value>(raw).is_err())
-    {
+    let failure = stream_failure.or_else(|| {
+        let incomplete = (!completed && finish_reason.is_none())
+            || tool_args
+                .values()
+                .any(|raw| serde_json::from_str::<Value>(raw).is_err());
+        incomplete.then(|| "incomplete model response or invalid tool arguments".into())
+    });
+    if let Some(message) = failure {
         partial.stop_reason = StopReason::Error;
-        partial.error_message = Some("incomplete model response or invalid tool arguments".into());
+        partial.error_message = Some(message);
         close_open_blocks(
             &mut partial,
             &mut text_index,
