@@ -1040,6 +1040,11 @@ fn convert_message(
                     }
                 }
             }
+            // Ollama rejects null assistant content without a tool call.
+            if a.stop_reason == StopReason::Length && text_parts.is_empty() && tool_calls.is_empty()
+            {
+                return Ok(None);
+            }
             let mut out = json!({
                 "role": "assistant",
                 "content": if text_parts.is_empty() { Value::Null } else { json!(text_parts) },

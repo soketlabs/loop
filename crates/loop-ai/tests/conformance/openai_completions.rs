@@ -228,6 +228,42 @@ fn messages(body: &Value) -> impl Iterator<Item = &Value> {
 crate::conformance_suite!(Completions);
 
 #[tokio::test]
+async fn omits_empty_length_reply_from_continuation_history() {
+    use loop_ai::{Context, Message, SimpleStreamOptions, StopReason};
+
+    let body = harness::sse(
+        None,
+        &json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 2100, "completion_tokens": 1024, "total_tokens": 3124},
+        }),
+    ) + DONE;
+    let rig = harness::Rig::sse(&Completions, body);
+    let mut context = Context {
+        messages: vec![Message::user_text("Original prompt")],
+        ..Default::default()
+    };
+
+    let run = rig.run(&context, SimpleStreamOptions::default()).await;
+    assert_eq!(run.message.stop_reason, StopReason::Length);
+    assert!(run.message.content.is_empty());
+    assert_eq!(run.message.usage.output, 1024);
+    context.messages.extend([
+        Message::Assistant(run.message),
+        Message::user_text("Continue"),
+    ]);
+
+    rig.run(&context, SimpleStreamOptions::default()).await;
+    assert_eq!(
+        rig.request_body()["messages"],
+        json!([
+            {"role": "user", "content": "Original prompt"},
+            {"role": "user", "content": "Continue"},
+        ])
+    );
+}
+
+#[tokio::test]
 async fn mid_stream_errors_keep_partial_text() {
     let cases = [
         (
