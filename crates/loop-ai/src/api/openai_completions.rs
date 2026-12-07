@@ -321,12 +321,21 @@ async fn run_stream(
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or_default();
+        let mut error_finish = false;
+        for reason in choices.iter().filter_map(|c| c["finish_reason"].as_str()) {
+            match reason {
+                "error" => error_finish = true,
+                // A later choice can stop normally. Keep the filter and read trailing usage.
+                "content_filter" => partial.raw_stop_reason = Some(reason.into()),
+                "" | "null" => {}
+                _ => finish_reason = Some(reason.into()),
+            }
+        }
         let error = &chunk["error"];
-        let error_finish = choices
-            .iter()
-            .any(|choice| choice["finish_reason"] == "error");
         if !error.is_null() || error_finish {
-            partial.raw_stop_reason = error_finish.then(|| "error".into());
+            if error_finish {
+                partial.raw_stop_reason = Some("error".into());
+            }
             let detail = error["message"]
                 .as_str()
                 .or_else(|| error.as_str())
@@ -341,12 +350,6 @@ async fn run_stream(
         }
 
         for choice in choices {
-            if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-                if !fr.is_empty() && fr != "null" {
-                    finish_reason = Some(fr.to_string());
-                }
-            }
-
             let delta = choice.get("delta").cloned().unwrap_or(json!({}));
 
             // Reasoning / thinking content (various vendor shapes).
@@ -380,8 +383,8 @@ async fn run_stream(
                 }
             }
 
-            if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
-                if !content.is_empty() {
+            for field in ["content", "refusal"] {
+                if let Some(content) = delta[field].as_str().filter(|s| !s.is_empty()) {
                     // Close thinking before text if needed.
                     if let Some(idx) = thinking_index.take() {
                         let text = thinking_text(&partial, idx);
@@ -498,6 +501,10 @@ async fn run_stream(
     };
 
     let failure = stream_failure.or_else(|| {
+        if partial.raw_stop_reason.as_deref() == Some("content_filter") {
+            calculate_cost(&model, &mut partial.usage);
+            return Some("the response stopped early (content_filter)".into());
+        }
         let incomplete = (!completed && finish_reason.is_none())
             || tool_args
                 .values()
@@ -693,7 +700,6 @@ fn map_finish_reason(
         Some("stop") | Some("end_turn") => StopReason::Stop,
         Some("length") | Some("max_tokens") => StopReason::Length,
         Some("tool_calls") | Some("function_call") => StopReason::ToolUse,
-        Some("content_filter") => StopReason::Stop,
         Some(other) => partial_raw_fallback(other, has_tools),
         None if !compat.supports_finish_reason => {
             if has_tools {
