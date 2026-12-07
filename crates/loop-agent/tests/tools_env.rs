@@ -57,6 +57,24 @@ fn text(result: &loop_agent::AgentToolResult) -> &str {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_reports_nonzero_exit_status_in_result_text() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let bash = create_bash_tool(Arc::new(HostExecutionEnv::new(dir.path())));
+
+    for (command, expected) in [
+        ("printf SAME", "SAME"),
+        ("printf SAME; exit 7", "SAME\n\nExit code: 7"),
+        ("exit 7", "Exit code: 7"),
+    ] {
+        let result = (bash.execute)("bash".into(), json!({"command": command}), None, None).await?;
+        assert_eq!(text(&result), expected, "{command}");
+    }
+    Ok(())
+}
+
 /// This test binary parses documents in process; the `loop` binary uses a
 /// child (see loop-cli's `document_reader` test).
 fn in_process_reader() {
