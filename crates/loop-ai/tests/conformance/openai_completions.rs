@@ -281,16 +281,41 @@ async fn premature_eof_keeps_reasoning_and_fails() {
 
 #[tokio::test]
 async fn incomplete_tool_arguments_are_never_successful() {
-    let body = chunk(
-        json!({"tool_calls":[{"index":0,"id":"t","function":{"name":"noop","arguments":"{\"x\":1"}}]}),
-        Some("tool_calls"),
-    ) + DONE;
-    let rig = harness::Rig::sse(&Completions, body);
-    let run = rig
-        .run(
-            &loop_ai::Context::default(),
-            loop_ai::SimpleStreamOptions::default(),
-        )
-        .await;
-    assert_eq!(run.message.stop_reason, loop_ai::StopReason::Error);
+    for (finish, expected) in [
+        ("tool_calls", json!({})),
+        ("length", json!({"x": 1})),
+        ("error", json!({"x": 1})),
+    ] {
+        let body = chunk(
+            json!({"tool_calls":[{"index":0,"id":"t","function":{"name":"noop","arguments":"{\"x\":1"}}]}),
+            None,
+        ) + &chunk(json!({}), Some(finish))
+            + DONE;
+        let rig = harness::Rig::sse(&Completions, body);
+        let run = rig
+            .run(
+                &loop_ai::Context::default(),
+                loop_ai::SimpleStreamOptions::default(),
+            )
+            .await;
+        assert_eq!(run.message.stop_reason, loop_ai::StopReason::Error);
+        let end = run.events.iter().find_map(|event| match event {
+            loop_ai::AssistantMessageEvent::ToolcallEnd {
+                tool_call, partial, ..
+            } => Some((tool_call, partial)),
+            _ => None,
+        });
+        let (call, partial) = end.expect("tool call ended");
+        assert_eq!(call.arguments, expected, "finish reason: {finish}");
+        if finish == "tool_calls" {
+            assert_eq!(partial.stop_reason, loop_ai::StopReason::Pending);
+            assert!(partial
+                .error_message
+                .as_deref()
+                .is_some_and(|error| error.contains("line 1 column 6")));
+        } else {
+            assert_eq!(partial.stop_reason, loop_ai::StopReason::Error);
+            assert_eq!(partial.error_message, run.message.error_message);
+        }
+    }
 }

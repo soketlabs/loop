@@ -1,6 +1,6 @@
 //! Low-level agent loop: turns, tool execution, and event emission.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use futures::StreamExt;
 use loop_ai::{
@@ -445,13 +445,17 @@ async fn run_loop(
                 }
             }
 
+            let mut response = ResponseStream {
+                stream_fn,
+                tool_argument_errors: HashMap::new(),
+            };
             let message = request_with_compaction(
                 current_context,
                 &config,
                 &mut compaction,
                 cancel,
                 emit,
-                stream_fn,
+                &mut response,
             )
             .instrument(turn.clone())
             .await;
@@ -492,7 +496,15 @@ async fn run_loop(
                     if message.stop_reason == StopReason::Length {
                         fail_tool_calls_from_truncated(&tool_calls, emit).await
                     } else {
-                        execute_tool_calls(current_context, &message, &config, cancel, emit).await
+                        execute_tool_calls(
+                            current_context,
+                            &message,
+                            &config,
+                            cancel,
+                            emit,
+                            &response.tool_argument_errors,
+                        )
+                        .await
                     }
                 }
                 .instrument(turn.clone())
@@ -637,10 +649,10 @@ async fn request_with_compaction(
     state: &mut CompactionState,
     cancel: Option<&CancellationToken>,
     emit: &AgentEventSink,
-    stream_fn: &StreamFn,
+    response: &mut ResponseStream<'_>,
 ) -> AssistantMessage {
     let Some(compaction) = config.compaction.as_ref().filter(|c| c.settings.enabled) else {
-        return stream_assistant_response(context, config, cancel, emit, stream_fn).await;
+        return stream_assistant_response(context, config, cancel, emit, response).await;
     };
     let window = config.model.context_window;
 
@@ -692,7 +704,7 @@ async fn request_with_compaction(
     }
 
     let (message, pushed, announced) =
-        stream_attempt(context, config, cancel, emit, stream_fn).await;
+        stream_attempt(context, config, cancel, emit, response).await;
     if !is_context_overflow_error(&config.model, &message)
         || cancel.is_some_and(CancellationToken::is_cancelled)
     {
@@ -725,7 +737,7 @@ async fn request_with_compaction(
         {
             Ok(()) => {
                 let (retry, pushed, announced) =
-                    stream_attempt(context, config, cancel, emit, stream_fn).await;
+                    stream_attempt(context, config, cancel, emit, response).await;
                 if !is_context_overflow_error(&config.model, &retry) {
                     return finish_response(context, retry, pushed, announced, emit).await;
                 }
@@ -821,6 +833,11 @@ async fn compact_context(
     Ok(())
 }
 
+struct ResponseStream<'a> {
+    stream_fn: &'a StreamFn,
+    tool_argument_errors: HashMap<String, String>,
+}
+
 /// The response of a request that a cancel stopped before it was sent.
 fn aborted_response(model: &loop_ai::Model) -> AssistantMessage {
     let mut message = AssistantMessage::pending(model);
@@ -834,10 +851,10 @@ async fn stream_assistant_response(
     config: &AgentLoopConfig,
     cancel: Option<&CancellationToken>,
     emit: &AgentEventSink,
-    stream_fn: &StreamFn,
+    response: &mut ResponseStream<'_>,
 ) -> AssistantMessage {
     let (message, pushed, announced) =
-        stream_attempt(context, config, cancel, emit, stream_fn).await;
+        stream_attempt(context, config, cancel, emit, response).await;
     finish_response(context, message, pushed, announced, emit).await
 }
 
@@ -889,7 +906,7 @@ async fn stream_attempt(
     config: &AgentLoopConfig,
     cancel: Option<&CancellationToken>,
     emit: &AgentEventSink,
-    stream_fn: &StreamFn,
+    response: &mut ResponseStream<'_>,
 ) -> (AssistantMessage, bool, bool) {
     let mut messages = context.messages.clone();
     if let Some(transform) = &config.transform_context {
@@ -934,11 +951,11 @@ async fn stream_attempt(
     .await;
 
     let mut generation = GenerationObserver::start(&config.model, &llm_context, &options);
-    let response = stream_fn(config.model.clone(), llm_context, options).await;
-    let mut stream = response;
+    let mut stream = (response.stream_fn)(config.model.clone(), llm_context, options).await;
     let mut partial_message: Option<AssistantMessage> = None;
     let mut added_partial = false;
     let mut announced = false;
+    let mut tool_argument_errors = HashMap::new();
 
     while let Some(event) = stream.next().await {
         generation.on_event(&event);
@@ -959,6 +976,17 @@ async fn stream_attempt(
             | AssistantMessageEvent::ToolcallStart { partial, .. }
             | AssistantMessageEvent::ToolcallDelta { partial, .. }
             | AssistantMessageEvent::ToolcallEnd { partial, .. } => {
+                // An interrupted stream also closes open tool blocks, with a
+                // stream-level error on the partial rather than a parse error.
+                if let (AssistantMessageEvent::ToolcallEnd { tool_call, .. }, Some(error)) = (
+                    &event,
+                    partial
+                        .error_message
+                        .as_ref()
+                        .filter(|_| partial.stop_reason == StopReason::Pending),
+                ) {
+                    tool_argument_errors.insert(tool_call.id.clone(), error.clone());
+                }
                 if let Some(started) = partial_message.as_ref().filter(|_| !announced) {
                     announced = true;
                     emit_ev(
@@ -988,8 +1016,22 @@ async fn stream_attempt(
         }
     }
 
-    let final_message = stream.result().await;
+    let mut final_message = stream.result().await;
+    if !tool_argument_errors.is_empty()
+        && final_message.stop_reason == StopReason::Error
+        && final_message.api == loop_ai::API_OPENAI_COMPLETIONS
+        && matches!(
+            final_message.raw_stop_reason.as_deref(),
+            Some("tool_calls" | "function_call")
+        )
+    {
+        final_message.stop_reason = StopReason::ToolUse;
+        final_message.error_message = None;
+    } else {
+        tool_argument_errors.clear();
+    }
     generation.finish(&final_message);
+    response.tool_argument_errors = tool_argument_errors;
     (final_message, added_partial, announced)
 }
 
@@ -1044,17 +1086,20 @@ async fn execute_tool_calls(
     config: &AgentLoopConfig,
     cancel: Option<&CancellationToken>,
     emit: &AgentEventSink,
+    tool_argument_errors: &HashMap<String, String>,
 ) -> ExecutedToolCallBatch {
-    let tool_calls: Vec<ToolCall> = assistant_message
+    let tool_calls: Vec<_> = assistant_message
         .content
         .iter()
         .filter_map(|c| match c {
-            AssistantContent::ToolCall(tc) => Some(tc.clone()),
+            AssistantContent::ToolCall(tc) => {
+                Some((tc, tool_argument_errors.get(&tc.id).map(String::as_str)))
+            }
             _ => None,
         })
         .collect();
 
-    let has_sequential = tool_calls.iter().any(|tc| {
+    let has_sequential = tool_calls.iter().any(|(tc, _)| {
         current_context
             .tools
             .as_ref()
@@ -1089,7 +1134,7 @@ async fn execute_tool_calls(
 async fn execute_tool_calls_sequential(
     current_context: &AgentContext,
     assistant_message: &AssistantMessage,
-    tool_calls: &[ToolCall],
+    tool_calls: &[(&ToolCall, Option<&str>)],
     config: &AgentLoopConfig,
     cancel: Option<&CancellationToken>,
     emit: &AgentEventSink,
@@ -1097,7 +1142,7 @@ async fn execute_tool_calls_sequential(
     let mut finalized_calls = Vec::new();
     let mut messages = Vec::new();
 
-    for tool_call in tool_calls {
+    for &(tool_call, argument_error) in tool_calls {
         emit_ev(
             emit,
             AgentEvent::ToolExecutionStart {
@@ -1112,6 +1157,7 @@ async fn execute_tool_calls_sequential(
             current_context,
             assistant_message,
             tool_call,
+            argument_error,
             config,
             cancel,
         )
@@ -1169,7 +1215,7 @@ async fn execute_tool_calls_sequential(
 async fn execute_tool_calls_parallel(
     current_context: &AgentContext,
     assistant_message: &AssistantMessage,
-    tool_calls: &[ToolCall],
+    tool_calls: &[(&ToolCall, Option<&str>)],
     config: &AgentLoopConfig,
     cancel: Option<&CancellationToken>,
     emit: &AgentEventSink,
@@ -1186,7 +1232,7 @@ async fn execute_tool_calls_parallel(
     }
 
     let mut entries = Vec::new();
-    for tool_call in tool_calls {
+    for &(tool_call, argument_error) in tool_calls {
         emit_ev(
             emit,
             AgentEvent::ToolExecutionStart {
@@ -1201,6 +1247,7 @@ async fn execute_tool_calls_parallel(
             current_context,
             assistant_message,
             tool_call,
+            argument_error,
             config,
             cancel,
         )
@@ -1321,6 +1368,7 @@ async fn prepare_tool_call(
     current_context: &AgentContext,
     assistant_message: &AssistantMessage,
     tool_call: &ToolCall,
+    argument_error: Option<&str>,
     config: &AgentLoopConfig,
     cancel: Option<&CancellationToken>,
 ) -> PrepOutcome {
@@ -1329,6 +1377,7 @@ async fn prepare_tool_call(
         current_context,
         assistant_message,
         tool_call,
+        argument_error,
         config,
         cancel,
     )
@@ -1344,15 +1393,33 @@ async fn prepare_tool_call_inner(
     current_context: &AgentContext,
     assistant_message: &AssistantMessage,
     tool_call: &ToolCall,
+    argument_error: Option<&str>,
     config: &AgentLoopConfig,
     cancel: Option<&CancellationToken>,
 ) -> PrepOutcome {
     let tool = current_context
         .tools
         .as_ref()
-        .and_then(|tools| tools.iter().find(|t| t.name == tool_call.name).cloned());
+        .and_then(|tools| tools.iter().find(|t| t.name == tool_call.name));
 
-    let Some(tool) = tool else {
+    if let Some(error) = argument_error {
+        let expected = match tool {
+            Some(tool) => format!(
+                "Expected arguments matching this JSON schema: {}",
+                tool.parameters
+            ),
+            None => "Expected a JSON object for a registered tool.".into(),
+        };
+        return PrepOutcome::Immediate {
+            result: create_error_tool_result(format!(
+                "Invalid JSON arguments for tool {}: {error}. {expected} Re-issue the call with valid JSON.",
+                tool_call.name
+            )),
+            is_error: true,
+        };
+    }
+
+    let Some(tool) = tool.cloned() else {
         return PrepOutcome::Immediate {
             result: create_error_tool_result(format!("Tool {} not found", tool_call.name)),
             is_error: true,

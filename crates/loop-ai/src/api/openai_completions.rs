@@ -497,12 +497,22 @@ async fn run_stream(
         }
     };
 
+    let finished_tool_use = matches!(
+        finish_reason.as_deref(),
+        Some("tool_calls" | "function_call")
+    );
+    let incomplete_response = "incomplete model response or invalid tool arguments";
     let failure = stream_failure.or_else(|| {
         let incomplete = (!completed && finish_reason.is_none())
-            || tool_args
-                .values()
-                .any(|raw| serde_json::from_str::<Value>(raw).is_err());
-        incomplete.then(|| "incomplete model response or invalid tool arguments".into())
+            || tool_args.iter().any(|(&index, raw)| {
+                let can_report_tool_error = finished_tool_use
+                    && matches!(
+                        &partial.content[index],
+                        AssistantContent::ToolCall(call) if !call.id.is_empty() && !call.name.is_empty()
+                    );
+                !can_report_tool_error && serde_json::from_str::<Value>(raw).is_err()
+            });
+        incomplete.then(|| incomplete_response.into())
     });
     if let Some(message) = failure {
         partial.stop_reason = StopReason::Error;
@@ -541,32 +551,44 @@ async fn run_stream(
     }
     let mut tool_indexes: Vec<usize> = tool_map.into_values().collect();
     tool_indexes.sort_unstable();
+    let mut malformed_arguments = false;
     for content_index in tool_indexes {
-        if let AssistantContent::ToolCall(call) = &partial.content[content_index] {
-            let finalized = {
-                let raw = tool_args.get(&content_index).cloned().unwrap_or_default();
-                let mut c = call.clone();
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    c.arguments = v;
-                } else {
-                    c.arguments = parse_streaming_json(&raw);
+        if let AssistantContent::ToolCall(call) = &mut partial.content[content_index] {
+            let raw = tool_args.get(&content_index).map_or("", String::as_str);
+            let argument_error = match serde_json::from_str(raw) {
+                Ok(arguments) => {
+                    call.arguments = arguments;
+                    None
                 }
-                c
+                Err(error) => {
+                    malformed_arguments = true;
+                    // Replay this call with valid JSON. Its result will explain
+                    // why the arguments were rejected.
+                    call.arguments = Value::Object(Default::default());
+                    Some(error.to_string())
+                }
             };
-            if let AssistantContent::ToolCall(call) = &mut partial.content[content_index] {
-                *call = finalized.clone();
-            }
+            let finalized = call.clone();
+            let mut event_partial = partial.clone();
+            // The diagnostic belongs to this ToolcallEnd, not the transcript.
+            event_partial.error_message = argument_error;
             handle.push(AssistantMessageEvent::ToolcallEnd {
                 content_index,
                 tool_call: finalized,
-                partial: partial.clone(),
+                partial: event_partial,
             });
         }
     }
 
     calculate_cost(&model, &mut partial.usage);
 
-    let reason = map_finish_reason(finish_reason.as_deref(), &partial, &compat);
+    let reason = if malformed_arguments {
+        // Stream consumers must opt in to recovering the rejected calls.
+        partial.error_message = Some(incomplete_response.into());
+        StopReason::Error
+    } else {
+        map_finish_reason(finish_reason.as_deref(), &partial, &compat)
+    };
     partial.stop_reason = reason;
     partial.raw_stop_reason = finish_reason;
 

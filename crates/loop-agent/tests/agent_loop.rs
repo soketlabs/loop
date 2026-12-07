@@ -7,9 +7,12 @@ use loop_agent::{
     agent_loop, collect_agent_events, run_agent_loop, stream_fn_from_models, AgentContext,
     AgentEvent, AgentLoopConfig, AgentMessage, AgentTool, AgentToolResult, ToolExecutionMode,
 };
-use loop_ai::providers::{faux_provider, FauxResponse, FauxScript};
-use loop_ai::{Models, ToolCall};
-use serde_json::json;
+use loop_ai::providers::{
+    custom_provider, faux_provider, CustomModelSpec, CustomProviderConfig, FauxResponse, FauxScript,
+};
+use loop_ai::{Message, Models, StopReason, ToolCall};
+use loop_test_support::{FakeHttpServer, FakeResponse};
+use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 fn setup_faux(script: FauxScript) -> (Models, loop_ai::Model) {
@@ -17,6 +20,118 @@ fn setup_faux(script: FauxScript) -> (Models, loop_ai::Model) {
     models.set_provider(faux_provider(script));
     let model = models.model("faux", "faux-model").unwrap();
     (models, model)
+}
+
+#[tokio::test]
+async fn malformed_tool_arguments_can_be_corrected() {
+    fn response(delta: Value, finish_reason: &str) -> FakeResponse {
+        let data =
+            json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]});
+        FakeResponse::new(
+            200,
+            "text/event-stream",
+            format!("data: {data}\n\ndata: [DONE]\n\n"),
+        )
+    }
+
+    let tool_response = |id: &str, arguments: &str| {
+        response(
+            json!({"tool_calls": [{"index": 0, "id": id, "type": "function",
+                "function": {"name": "bash", "arguments": arguments}}]}),
+            "tool_calls",
+        )
+    };
+
+    let replies = parking_lot::Mutex::new(
+        [
+            tool_response("bad", r#"{"command":"printf ok""#),
+            tool_response("fixed", r#"{"command":"printf ok"}"#),
+            response(json!({"content": "Complete answer."}), "stop"),
+        ]
+        .into_iter(),
+    );
+    let server = FakeHttpServer::start(move |_| match replies.lock().next() {
+        Some(response) => response,
+        None => FakeResponse::new(400, "text/plain", "unexpected request"),
+    });
+    let models = Arc::new(Models::new());
+    models.set_provider(custom_provider(CustomProviderConfig {
+        id: "mock".into(),
+        name: None,
+        base_url: format!("{}/v1", server.base_url()),
+        api_key_env: vec![],
+        models: vec![CustomModelSpec::new("stub")],
+        headers: None,
+    }));
+    let model = models.model("mock", "stub").expect("mock model");
+
+    let executed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let tool = AgentTool::simple(
+        "bash",
+        "Bash",
+        "Run a command",
+        json!({"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}),
+        {
+            let executed = Arc::clone(&executed);
+            move |id, args, _, _| {
+                executed.lock().push((id, args));
+                async { Ok(AgentToolResult::text("ok")) }
+            }
+        },
+    );
+    let events = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        collect_agent_events(agent_loop(
+            vec![AgentMessage::user_text("go")],
+            AgentContext {
+                tools: Some(vec![tool]),
+                ..Default::default()
+            },
+            AgentLoopConfig::new(model),
+            None,
+            Some(stream_fn_from_models(models)),
+        )),
+    )
+    .await
+    .expect("agent run completed");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3, "the model must get a chance to retry");
+    let request: Value = serde_json::from_slice(&requests[1].body).expect("retry request JSON");
+    let messages = request["messages"].as_array().expect("retry messages");
+    let call = &messages[messages.len() - 2]["tool_calls"][0];
+    assert_eq!(call["id"], "bad");
+    assert_eq!(call["function"]["arguments"], "{}");
+    let error = messages.last().expect("tool error");
+    assert_eq!(error["role"], "tool");
+    assert_eq!(error["tool_call_id"], "bad");
+    let error_text = error["content"].as_str().expect("text tool error");
+    assert!(error_text.contains("line 1 column 22"), "{error_text}");
+    assert!(
+        error_text.contains(r#""command":{"type":"string"}"#),
+        "{error_text}"
+    );
+
+    assert_eq!(
+        *executed.lock(),
+        [("fixed".into(), json!({"command": "printf ok"}))]
+    );
+    let request: Value = serde_json::from_slice(&requests[2].body).expect("final request JSON");
+    let messages = request["messages"].as_array().expect("final messages");
+    let result = messages.last().expect("corrected call result");
+    assert_eq!(result["tool_call_id"], "fixed");
+    assert_eq!(result["content"], "ok");
+
+    let Some(AgentEvent::AgentEnd { messages }) = events.last() else {
+        panic!("missing agent end event");
+    };
+    assert!(messages.iter().any(|m| {
+        matches!(m.as_llm(), Some(Message::ToolResult(r)) if r.tool_call_id == "bad" && r.is_error)
+    }));
+    assert!(matches!(
+        messages.last().and_then(AgentMessage::as_llm),
+        Some(Message::Assistant(m)) if m.stop_reason == StopReason::Stop
+    ));
 }
 
 #[tokio::test]
