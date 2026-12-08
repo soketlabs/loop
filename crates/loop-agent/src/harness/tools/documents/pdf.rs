@@ -124,15 +124,17 @@ fn extract_into(bytes: &[u8], info: &mut PdfInfo) -> Result<String, String> {
     pdf_extract::output_doc(&doc, &mut collector).map_err(|e| e.to_string())?;
     let pages: Vec<Vec<Line>> = collector.pages.into_iter().map(lines).collect();
     let markdown = layout(&pages);
-    let chars = markdown.chars().filter(|c| !c.is_whitespace()).count();
-    let garbled = markdown
-        .chars()
-        .filter(|c| {
-            *c == '\u{FFFD}'
-                || ('\u{E000}'..='\u{F8FF}').contains(c)
-                || c.is_control() && !c.is_whitespace()
-        })
-        .count();
+    let mut chars = 0usize;
+    let mut garbled = 0usize;
+    for c in pages.iter().flatten().flat_map(|l| l.text.chars()) {
+        if c.is_whitespace() {
+            continue;
+        }
+        chars += 1;
+        if c == '\u{FFFD}' || ('\u{E000}'..='\u{F8FF}').contains(&c) || c.is_control() {
+            garbled += 1;
+        }
+    }
     info.readable = chars >= MIN_CHARS_PER_PAGE * pages.len().max(1) && garbled * 5 < chars;
     Ok(markdown)
 }
@@ -291,9 +293,13 @@ fn layout(pages: &[Vec<Line>]) -> String {
 
     let mut md = Markdown::default();
     for (n, page) in pages.iter().enumerate() {
-        if pages.len() > 1 {
-            md.block(&format!("<!-- page {} -->", n + 1));
-        }
+        let mut page_marked = false;
+        let mut mark_page = |md: &mut Markdown| {
+            if pages.len() > 1 && !page_marked {
+                md.block(&format!("<!-- page {} -->", n + 1));
+                page_marked = true;
+            }
+        };
         let left = page.iter().map(|l| l.x).fold(f64::MAX, f64::min);
         let widest = page.iter().map(|l| l.end - l.x).fold(0.0, f64::max);
         let mut current: Option<Pending> = None;
@@ -335,6 +341,7 @@ fn layout(pages: &[Vec<Line>]) -> String {
                     indents.clear();
                 }
                 if let Some(done) = current.take() {
+                    mark_page(&mut md);
                     emit(&mut md, done.0, done.1, &done.2);
                 }
                 current = Some((level, bullet, text, line));
@@ -344,6 +351,7 @@ fn layout(pages: &[Vec<Line>]) -> String {
             }
         }
         if let Some(done) = current.take() {
+            mark_page(&mut md);
             emit(&mut md, done.0, done.1, &done.2);
         }
     }

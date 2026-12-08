@@ -298,6 +298,11 @@ pub(super) async fn text_of(
         Ok(Reading::Done(c)) if c.truncated || c.text.len() > DEFAULT_MAX_BYTES => {
             Ok(Previous::TooLong)
         }
+        Ok(Reading::Done(c))
+            if c.pdf.is_some_and(|info| !info.readable) && c.text.trim().is_empty() =>
+        {
+            Ok(Previous::Unreadable("this PDF has no text layer".into()))
+        }
         Ok(Reading::Done(c)) => Ok(Previous::Text(c.text)),
         Ok(Reading::Refused { error, .. }) => Ok(Previous::Unreadable(error)),
         Err(e) if cancel.is_some_and(|c| c.is_cancelled()) => Err(e),
