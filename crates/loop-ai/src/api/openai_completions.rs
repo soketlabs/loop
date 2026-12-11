@@ -181,9 +181,12 @@ async fn run_stream(
     if let Some(hdrs) = &options.headers {
         for (k, v) in hdrs {
             if let Some(val) = v {
+                // `$session_id` lets a provider route each conversation with its
+                // own stable id (e.g. OpenCode Go's `x-opencode-session`).
+                let val = render_header_value(val, options.session_id.as_deref());
                 if let (Ok(name), Ok(value)) = (
                     HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(val),
+                    HeaderValue::from_str(&val),
                 ) {
                     headers.insert(name, value);
                 }
@@ -973,6 +976,14 @@ fn thinking_level_str(level: ThinkingLevel) -> &'static str {
     }
 }
 
+fn render_header_value(value: &str, session_id: Option<&str>) -> String {
+    if value == "$session_id" {
+        session_id.unwrap_or("loop").to_string()
+    } else {
+        value.to_string()
+    }
+}
+
 fn has_tool_history(messages: &[Message]) -> bool {
     messages.iter().any(|m| match m {
         Message::ToolResult(_) => true,
@@ -1064,6 +1075,22 @@ fn convert_message(
             }
             Ok(Some(out))
         }
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::render_header_value;
+
+    #[test]
+    fn session_placeholder_uses_the_current_session() {
+        assert_eq!(render_header_value("$session_id", Some("sess-1")), "sess-1");
+        // Headless calls without a session still send a stable value.
+        assert_eq!(render_header_value("$session_id", None), "loop");
+        assert_eq!(
+            render_header_value("static-value", Some("sess-1")),
+            "static-value"
+        );
     }
 }
 

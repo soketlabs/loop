@@ -1223,6 +1223,15 @@ pub(crate) fn load_custom_models_json(
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+            let headers = p
+                .get("headers")
+                .and_then(|v| v.as_object())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect::<std::collections::HashMap<_, _>>()
+                })
+                .filter(|m| !m.is_empty());
             let mut model_specs = p
                 .get("models")
                 .and_then(|v| v.as_array())
@@ -1257,7 +1266,7 @@ pub(crate) fn load_custom_models_json(
                 base_url: base_url.into(),
                 api_key_env,
                 models: model_specs,
-                headers: None,
+                headers,
             }));
         }
     }
@@ -1593,6 +1602,35 @@ mod tests {
         // String entries keep the listing defaults.
         let plain = models.model("zai", "plain-model").unwrap();
         assert_eq!(plain.context_window, 128_000);
+    }
+
+    #[test]
+    fn models_json_reads_request_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            models_json_path(dir.path()),
+            r#"{
+                "providers": [{
+                    "id": "gateway",
+                    "baseUrl": "https://gateway.example/v1",
+                    "headers": {
+                        "x-opencode-session": "$session_id",
+                        "x-static": "value"
+                    },
+                    "models": ["m"]
+                }]
+            }"#,
+        )
+        .unwrap();
+        let models = Models::new();
+        load_custom_models_json(dir.path(), &models, &[]).unwrap();
+        let provider = models.provider("gateway").unwrap();
+        let headers = provider.headers.as_ref().unwrap();
+        assert_eq!(
+            headers.get("x-opencode-session").map(String::as_str),
+            Some("$session_id")
+        );
+        assert_eq!(headers.get("x-static").map(String::as_str), Some("value"));
     }
 
     #[test]

@@ -22,6 +22,19 @@ In `models.json`, custom provider `models` can be string ids (listed with metada
 }
 ```
 
+A provider may also set extra request `headers`. The value `$session_id` is replaced with the current Loop session id, for backends that route per conversation (for example OpenCode Go's `x-opencode-session`):
+
+```json
+{
+  "providers": [{
+    "id": "my-gateway",
+    "baseUrl": "https://gateway.example/v1",
+    "headers": { "x-opencode-session": "$session_id" },
+    "models": ["my-model"]
+  }]
+}
+```
+
 Custom providers added with `/login custom` can also save per-model thinking metadata in the global `settings.json`:
 
 ```json
