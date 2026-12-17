@@ -14,12 +14,19 @@ use crate::auth::ModelAuth;
 use crate::models::ApiAdapter;
 use crate::stream::{create_assistant_message_event_stream, AssistantMessageEventStream};
 use crate::types::{
-    AssistantContent, AssistantMessage, AssistantMessageEvent, Context, MaxTokensField, Message,
-    Model, ProviderResponse, ResolvedOpenAICompletionsCompat, SimpleStreamOptions, StopReason,
-    StreamOptions, TextContent, ThinkingContent, ThinkingFormat, ThinkingLevel, ToolCall,
-    ToolResultContent, Usage, UserContent, UserMessageContent,
+    AssistantContent, AssistantMessage, AssistantMessageEvent, Context, ImageContent,
+    MaxTokensField, Message, Model, ProviderResponse, ResolvedOpenAICompletionsCompat,
+    SimpleStreamOptions, StopReason, StreamOptions, TextContent, ThinkingContent, ThinkingFormat,
+    ThinkingLevel, ToolCall, ToolResultContent, Usage, UserContent, UserMessageContent,
 };
 use crate::utils::{calculate_cost, parse_streaming_json};
+
+/// Stands in for an image inside a `role: "tool"` message, whose content is
+/// text-only; the pixels follow in a user message.
+const TOOL_IMAGE_NOTE: &str = "(image attached in the next user message)";
+/// Assistant turn that keeps providers which reject a user turn straight
+/// after tool results (`requires_assistant_after_tool_result`) happy.
+const TOOL_IMAGES_ASSISTANT_BRIDGE: &str = "Tool results received.";
 
 /// Adapter for OpenAI-compatible Chat Completions APIs.
 #[derive(Debug, Clone)]
@@ -747,7 +754,19 @@ fn build_payload(
         }));
     }
 
+    // `role: "tool"` content is text-only on the wire, so images returned by
+    // a batch of tool calls ride in one user message after the batch.
+    let mut tool_images: Vec<(&str, &ImageContent)> = Vec::new();
     for msg in messages {
+        if !matches!(msg, Message::ToolResult(_)) {
+            flush_tool_images(&mut openai_messages, &mut tool_images, compat);
+        }
+        if let Message::ToolResult(t) = msg {
+            tool_images.extend(t.content.iter().filter_map(|c| match c {
+                ToolResultContent::Image(img) => Some((t.tool_call_id.as_str(), img)),
+                ToolResultContent::Text(_) => None,
+            }));
+        }
         match convert_message(msg, compat) {
             Ok(Some(v)) => openai_messages.push(v),
             Ok(None) => {}
@@ -759,6 +778,7 @@ fn build_payload(
             }
         }
     }
+    flush_tool_images(&mut openai_messages, &mut tool_images, compat);
 
     let mut payload = json!({
         "model": model.id,
@@ -989,6 +1009,37 @@ fn has_tool_history(messages: &[Message]) -> bool {
     })
 }
 
+/// Emit the images collected from a batch of tool results as one user
+/// message, each labeled with the call that produced it.
+fn flush_tool_images(
+    out: &mut Vec<Value>,
+    images: &mut Vec<(&str, &ImageContent)>,
+    compat: &ResolvedOpenAICompletionsCompat,
+) {
+    if images.is_empty() {
+        return;
+    }
+    let mut parts = Vec::new();
+    let mut label: Option<&str> = None;
+    for (call_id, img) in images.drain(..) {
+        if label != Some(call_id) {
+            parts.push(json!({
+                "type": "text",
+                "text": format!("Image returned by tool call {call_id}:"),
+            }));
+            label = Some(call_id);
+        }
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": { "url": format!("data:{};base64,{}", img.mime_type, img.data) }
+        }));
+    }
+    if compat.requires_assistant_after_tool_result {
+        out.push(json!({"role": "assistant", "content": TOOL_IMAGES_ASSISTANT_BRIDGE}));
+    }
+    out.push(json!({"role": "user", "content": parts}));
+}
+
 fn convert_message(
     msg: &Message,
     compat: &ResolvedOpenAICompletionsCompat,
@@ -1055,7 +1106,7 @@ fn convert_message(
                 .iter()
                 .map(|c| match c {
                     ToolResultContent::Text(t) => t.text.as_str(),
-                    ToolResultContent::Image(_) => "[image]",
+                    ToolResultContent::Image(_) => TOOL_IMAGE_NOTE,
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -1191,5 +1242,123 @@ mod poison_tests {
         assert!(reasoning_rejected(&model));
         clear_reasoning_rejection(&model);
         assert!(!reasoning_rejected(&model));
+    }
+}
+
+#[cfg(test)]
+mod tool_image_tests {
+    use super::*;
+    use crate::api::detect_compat::resolve_compat;
+    use crate::providers::soket_seed_models;
+    use crate::types::{ImageContent, ToolResultMessage};
+
+    fn result(id: &str, content: Vec<ToolResultContent>) -> Message {
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: id.into(),
+            tool_name: "read".into(),
+            content,
+            details: None,
+            usage: None,
+            added_tool_names: None,
+            is_error: false,
+            timestamp: 0,
+        })
+    }
+
+    fn text(t: &str) -> ToolResultContent {
+        ToolResultContent::Text(TextContent {
+            text: t.into(),
+            text_signature: None,
+        })
+    }
+
+    fn png(data: &str) -> ToolResultContent {
+        ToolResultContent::Image(ImageContent {
+            data: data.into(),
+            mime_type: "image/png".into(),
+        })
+    }
+
+    fn wire(messages: &[Message], bridge: bool) -> Vec<Value> {
+        let model = soket_seed_models()[0].clone();
+        let context = Context {
+            system_prompt: None,
+            messages: vec![],
+            tools: None,
+        };
+        let mut compat = resolve_compat("https://gateway.example.com/v1", None);
+        compat.requires_assistant_after_tool_result = bridge;
+        let payload = build_payload(
+            &model,
+            &context,
+            messages,
+            &StreamOptions::default(),
+            &compat,
+            None,
+        )
+        .map_err(|e| e.message)
+        .expect("payload builds");
+        payload["messages"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_tool_image_reaches_the_model_in_a_user_message() {
+        let out = wire(
+            &[result("read0", vec![text("pixel.png"), png("AAAA")])],
+            false,
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["role"], "tool");
+        assert_eq!(out[0]["tool_call_id"], "read0");
+        let note = out[0]["content"].as_str().unwrap();
+        assert!(note.starts_with("pixel.png"));
+        assert!(!note.contains("[image]"));
+        assert_eq!(out[1]["role"], "user");
+        let parts = out[1]["content"].as_array().unwrap();
+        assert!(parts[0]["text"].as_str().unwrap().contains("read0"));
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            json!("data:image/png;base64,AAAA")
+        );
+    }
+
+    #[test]
+    fn parallel_tool_images_follow_all_tool_replies_labeled_by_call() {
+        let out = wire(
+            &[
+                result("a", vec![png("AA")]),
+                result("b", vec![text("no image")]),
+                result("c", vec![png("CC")]),
+                Message::user_text("next"),
+            ],
+            false,
+        );
+        let roles: Vec<_> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["tool", "tool", "tool", "user", "user"]);
+        let parts = out[3]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 4);
+        assert!(parts[0]["text"].as_str().unwrap().contains(" a:"));
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            json!("data:image/png;base64,AA")
+        );
+        assert!(parts[2]["text"].as_str().unwrap().contains(" c:"));
+        assert_eq!(
+            parts[3]["image_url"]["url"],
+            json!("data:image/png;base64,CC")
+        );
+    }
+
+    #[test]
+    fn text_only_results_add_no_user_message() {
+        let out = wire(&[result("a", vec![text("hi")])], false);
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn the_assistant_bridge_is_honored_when_required() {
+        let out = wire(&[result("a", vec![png("AA")])], true);
+        let roles: Vec<_> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["tool", "assistant", "user"]);
     }
 }

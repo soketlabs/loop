@@ -1,8 +1,8 @@
 //! OpenAI Chat Completions (`/chat/completions`) through the shared scenarios.
 
 use loop_ai::{
-    InputModality, Model, ModelCost, OpenAICompletionsAdapter, SharedApiAdapter,
-    API_OPENAI_COMPLETIONS,
+    ImageContent, InputModality, Message, Model, ModelCost, OpenAICompletionsAdapter,
+    SharedApiAdapter, ToolResultContent, ToolResultMessage, API_OPENAI_COMPLETIONS,
 };
 use loop_test_support::RecordedRequest;
 use serde_json::{json, Value};
@@ -293,4 +293,76 @@ async fn incomplete_tool_arguments_are_never_successful() {
         )
         .await;
     assert_eq!(run.message.stop_reason, loop_ai::StopReason::Error);
+}
+
+async fn read_png_context() -> loop_ai::Context {
+    let first = harness::Rig::sse(
+        &Completions,
+        Completions.tool_calls(&[("read0", "read", r#"{"path":"pixel.png"}"#)]),
+    );
+    let turn = first
+        .run(
+            &loop_ai::Context::default(),
+            loop_ai::SimpleStreamOptions::default(),
+        )
+        .await;
+    let mut context = loop_ai::Context::default();
+    context.messages.push(Message::Assistant(turn.message));
+    context
+        .messages
+        .push(Message::ToolResult(ToolResultMessage {
+            tool_call_id: "read0".into(),
+            tool_name: "read".into(),
+            content: vec![ToolResultContent::Image(ImageContent {
+                data: "AAAA".into(),
+                mime_type: "image/png".into(),
+            })],
+            details: None,
+            usage: None,
+            added_tool_names: None,
+            is_error: false,
+            timestamp: 0,
+        }));
+    context
+}
+
+#[tokio::test]
+async fn a_tool_result_image_reaches_a_vision_model() {
+    let mut rig = harness::Rig::sse(&Completions, text_chunks(&["Complete."]));
+    rig.model.input = vec![InputModality::Text, InputModality::Image];
+    rig.run(
+        &read_png_context().await,
+        loop_ai::SimpleStreamOptions::default(),
+    )
+    .await;
+
+    let body = rig.request_body();
+    let sent: Vec<&Value> = messages(&body).collect();
+    let tool = sent.iter().find(|m| m["role"] == "tool").unwrap();
+    assert_ne!(tool["content"], json!("[image]"));
+    let user = sent.last().unwrap();
+    assert_eq!(user["role"], "user");
+    assert_eq!(
+        user["content"][1]["image_url"]["url"],
+        json!("data:image/png;base64,AAAA")
+    );
+}
+
+#[tokio::test]
+async fn a_tool_result_image_is_explained_for_a_text_only_model() {
+    let rig = harness::Rig::sse(&Completions, text_chunks(&["Complete."]));
+    rig.run(
+        &read_png_context().await,
+        loop_ai::SimpleStreamOptions::default(),
+    )
+    .await;
+
+    let body = rig.request_body();
+    let sent: Vec<&Value> = messages(&body).collect();
+    let tool = sent.iter().find(|m| m["role"] == "tool").unwrap();
+    assert_eq!(
+        tool["content"],
+        json!("(tool image omitted: model does not support images)")
+    );
+    assert!(!body.to_string().contains("image_url"));
 }
