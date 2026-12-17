@@ -2440,6 +2440,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "loop-defensive"
+version = "0.7.2"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "clap",
+ "dirs",
+ "loop-agent",
+ "loop-ai",
+ "parking_lot",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "similar",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "walkdir",
+]
+
+[[package]]
 name = "loop-mcp"
 version = "0.7.2"
 dependencies = [
