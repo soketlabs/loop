@@ -272,6 +272,7 @@ struct LiveSession {
     escalations: crate::EscalationHost,
     reference: SessionRef,
     busy: AtomicBool,
+    compacting: AtomicBool,
     closing: AtomicBool,
     failure: Mutex<Option<String>>,
     permit: AsyncMutex<Option<OwnedSemaphorePermit>>,
@@ -396,6 +397,10 @@ impl Drop for ChangeClaim<'_> {
     }
 }
 impl LiveSession {
+    /// Whether this Session is running a turn, shell command or compaction.
+    pub(super) fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire) || self.compacting.load(Ordering::Acquire)
+    }
     /// `caller` acting on this Session, in its tenant.
     fn identity(&self, caller: &Caller) -> Identity {
         Identity::acting(caller, self.tenant.clone()).with_actor(self.actor.clone())
@@ -900,10 +905,7 @@ impl Runtime {
     /// `socket` is empty: the process serving the Runtime fills it in.
     pub fn status(&self) -> loop_protocol::rpc::RuntimeStatus {
         let sessions = self.sessions.lock().unwrap();
-        let busy = sessions
-            .values()
-            .filter(|s| s.busy.load(Ordering::Acquire))
-            .count();
+        let busy = sessions.values().filter(|s| s.is_busy()).count();
         loop_protocol::rpc::RuntimeStatus {
             auto_started: false,
             pid: std::process::id(),
@@ -958,7 +960,7 @@ impl Runtime {
         }
         let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
         for live in sessions {
-            if live.busy.load(Ordering::Acquire) || live.escalations.has_pending().await {
+            if live.is_busy() || live.escalations.has_pending().await {
                 return false;
             }
         }
@@ -1164,7 +1166,7 @@ impl Runtime {
                         .filter(|_| subagent)
                         .map(|s| reference(&s)),
                     live: live.is_some(),
-                    busy: live.is_some_and(|s| s.busy.load(Ordering::Acquire)),
+                    busy: live.is_some_and(|s| s.is_busy()),
                     created_ms: meta.created_at.max(0) as u64,
                     last_active_ms,
                 }
@@ -1214,10 +1216,7 @@ impl Runtime {
             for live in &sessions {
                 guards.push(live.lifecycle.lock().await);
             }
-            if sessions
-                .iter()
-                .any(|live| live.busy.load(Ordering::Acquire))
-            {
+            if sessions.iter().any(|live| live.is_busy()) {
                 return false;
             }
             for live in &sessions {
@@ -1659,7 +1658,7 @@ impl Runtime {
             if let Some(error) = live.failure.lock().unwrap().clone() {
                 return Err(failed(error));
             }
-            if refuse_busy && live.busy.load(Ordering::Acquire) {
+            if refuse_busy && live.is_busy() {
                 return Err(BackendError::Busy);
             }
             // The revisions the setter makes are this caller's.
@@ -1706,7 +1705,7 @@ impl SessionStats for Runtime {
         let mut stats = live.opened.native.stats(session).await?;
         let turn_state = if live.escalations.has_pending().await {
             "parked"
-        } else if live.busy.load(Ordering::Acquire) {
+        } else if live.is_busy() {
             "busy"
         } else {
             "idle"
@@ -2078,8 +2077,7 @@ impl AgentBackend for Runtime {
         }
     }
     fn is_busy(&self, session: &SessionRef) -> bool {
-        self.route(session)
-            .is_ok_and(|s| s.busy.load(Ordering::Acquire))
+        self.route(session).is_ok_and(|s| s.is_busy())
     }
     async fn shutdown(&self) {
         Runtime::shutdown(self).await;

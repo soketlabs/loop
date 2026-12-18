@@ -740,7 +740,7 @@ impl RuntimeAdmin for Runtime {
         let mut rows = Vec::with_capacity(live.len());
         let mut totals = RuntimeSessionTotals::default();
         for live in live {
-            let busy = live.busy.load(Ordering::Acquire);
+            let busy = live.is_busy();
             let state = if busy && live.escalations.has_pending().await {
                 "parked"
             } else if busy {

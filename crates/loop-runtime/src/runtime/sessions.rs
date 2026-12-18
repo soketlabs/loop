@@ -486,6 +486,7 @@ impl Runtime {
                 escalations,
                 reference: reference.clone(),
                 busy: AtomicBool::new(false),
+                compacting: AtomicBool::new(false),
                 closing: AtomicBool::new(false),
                 failure: Mutex::new(None),
                 permit: AsyncMutex::new(None),
@@ -688,7 +689,7 @@ impl Runtime {
     /// lifecycle lock.
     pub(super) async fn unloadable(&self, live: &LiveSession) -> bool {
         let key = &live.reference.key;
-        if live.busy.load(Ordering::Acquire)
+        if live.is_busy()
             || live.closing.load(Ordering::Acquire)
             || live.child.is_some()
             || live.parent.is_some()
