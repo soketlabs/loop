@@ -215,7 +215,8 @@ impl McpClientManager {
 
     /// Disconnect a single server by name. Returns true if it was connected.
     pub async fn disconnect(&self, name: &str) -> bool {
-        if let Some(conn) = self.connections.write().await.remove(name) {
+        let conn = self.connections.write().await.remove(name);
+        if let Some(conn) = conn {
             let _ = conn.client.cancel().await;
             true
         } else {
@@ -225,8 +226,14 @@ impl McpClientManager {
 
     /// Disconnect all servers.
     pub async fn disconnect_all(&self) {
-        let mut conns = self.connections.write().await;
-        for (_, conn) in conns.drain() {
+        let conns: Vec<McpConnection> = self
+            .connections
+            .write()
+            .await
+            .drain()
+            .map(|(_, conn)| conn)
+            .collect();
+        for conn in conns {
             let _ = conn.client.cancel().await;
         }
     }
