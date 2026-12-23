@@ -76,6 +76,38 @@ impl GlobalResources {
         Self::from_parts(agent_dir, credentials, models)
     }
 
+    /// Refresh a cold dynamic provider catalog before resolving an explicit
+    /// `--provider`/`--model` (or `provider/id`) choice.
+    pub async fn refresh_explicit_model(
+        &self,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let explicit = model.and_then(|m| provider.map(|p| (p, m)).or_else(|| m.split_once('/')));
+        if let Some((provider, id)) = explicit {
+            if self
+                .models
+                .provider(provider)
+                .is_some_and(|p| p.is_dynamic())
+                && self.models.model(provider, id).is_none()
+                && !self.credentials.is_logged_out(provider)
+            {
+                let refreshed = self
+                    .models
+                    .refresh(ModelsRefreshOptions {
+                        allow_network: Some(true),
+                        force: true,
+                        provider_id: Some(provider.into()),
+                    })
+                    .await;
+                if let Some(error) = refreshed.errors.get(provider) {
+                    bail!("could not load models for provider {provider}: {error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Inject a model catalog, including a faux provider, without network refresh.
     pub fn with_models(agent_dir: PathBuf, models: Arc<Models>) -> anyhow::Result<Self> {
         ensure_agent_dirs(&agent_dir)?;
@@ -821,31 +853,11 @@ impl SessionFactory {
         let models = Arc::clone(&globals.models);
         let credentials = Arc::clone(&globals.credentials);
         let mut settings = workspace.settings.clone();
-        // A cold custom catalog must resolve an explicit choice before the
+        // A cold dynamic catalog must resolve an explicit choice before the
         // background refresh has a chance to finish.
-        let explicit = opts.model.as_deref().and_then(|model| {
-            opts.provider
-                .as_deref()
-                .map(|provider| (provider, model))
-                .or_else(|| model.split_once('/'))
-        });
-        if let Some((provider, id)) = explicit {
-            if settings.providers.iter().any(|entry| entry.id == provider)
-                && models.model(provider, id).is_none()
-                && !credentials.is_logged_out(provider)
-            {
-                let refreshed = models
-                    .refresh(ModelsRefreshOptions {
-                        allow_network: Some(true),
-                        force: true,
-                        provider_id: Some(provider.into()),
-                    })
-                    .await;
-                if let Some(error) = refreshed.errors.get(provider) {
-                    bail!("could not load models for provider {provider}: {error}");
-                }
-            }
-        }
+        globals
+            .refresh_explicit_model(opts.provider.as_deref(), opts.model.as_deref())
+            .await?;
         let (mut model, mut model_note) = self.startup_model(&workspace, opts)?;
         if let Some(m) = &model {
             settings.set_selected_model(&m.provider, &m.id);
