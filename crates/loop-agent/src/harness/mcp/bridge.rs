@@ -6,6 +6,7 @@ use std::sync::Arc;
 use rmcp::model::{CallToolRequestParams, ContentBlock, Tool as McpTool};
 use serde_json::Value;
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
 use crate::types::{AgentTool, AgentToolResult};
 use loop_ai::{TextContent, ToolResultContent};
@@ -65,15 +66,25 @@ fn make_agent_tool(
         label,
         description,
         parameters,
-        move |_id, args, _cancel, _on_update| {
+        move |_id, args, cancel, _on_update| {
             let conns = Arc::clone(&conns);
             let tool_name = original_tool_name.clone();
             let server = srv_name.clone();
             async move {
-                let guard = conns.read().await;
-                let conn = guard
-                    .get(&server)
-                    .ok_or_else(|| format!("MCP server '{server}' is not connected"))?;
+                if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    return Err("cancelled".into());
+                }
+
+                // Clone the peer handle and release the connections read lock
+                // before awaiting the RPC so disconnect()/connect() cannot
+                // deadlock behind a slow or hanging MCP tool call.
+                let peer = {
+                    let guard = conns.read().await;
+                    let conn = guard
+                        .get(&server)
+                        .ok_or_else(|| format!("MCP server '{server}' is not connected"))?;
+                    conn.client.peer().clone()
+                };
 
                 let mut params = CallToolRequestParams::new(tool_name.clone());
                 if let Some(map) = args.as_object() {
@@ -82,11 +93,19 @@ fn make_agent_tool(
                     }
                 }
 
-                let result = conn
-                    .client
-                    .call_tool(params)
-                    .await
-                    .map_err(|e| format!("MCP call_tool '{tool_name}' failed: {e}"))?;
+                // Stop awaiting locally on cancel rather than blocking on a
+                // potentially wedged transport; the peer stays usable for later
+                // calls and discards any late response.
+                let call = peer.call_tool(params);
+                let result = match cancel {
+                    Some(token) => tokio::select! {
+                        biased;
+                        () = token.cancelled() => return Err("cancelled".into()),
+                        res = call => res,
+                    },
+                    None => call.await,
+                }
+                .map_err(|e| format!("MCP call_tool '{tool_name}' failed: {e}"))?;
 
                 let content = mcp_content_to_tool_result(&result.content);
 
