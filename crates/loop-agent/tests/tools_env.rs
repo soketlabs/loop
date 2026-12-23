@@ -57,6 +57,35 @@ fn text(result: &loop_agent::AgentToolResult) -> &str {
     }
 }
 
+#[tokio::test]
+async fn read_reports_truncation_in_text() {
+    let dir = tempfile::tempdir().expect("create test directory");
+    let read = create_read_tool(Arc::new(HostExecutionEnv::new(dir.path())));
+    let prefix = "x".repeat(49_999);
+    std::fs::write(dir.path().join("short.txt"), &prefix).expect("write short file");
+    // The two-byte character straddles the 50,000-byte cutoff.
+    std::fs::write(dir.path().join("long.txt"), format!("{prefix}éTAIL")).expect("write long file");
+
+    let short = (read.execute)("1".into(), json!({"path": "short.txt"}), None, None)
+        .await
+        .expect("read short file");
+    assert_eq!(short.details["truncated"], false);
+    assert!(text(&short) == prefix, "expected the entire short file");
+
+    let long = (read.execute)("2".into(), json!({"path": "long.txt"}), None, None)
+        .await
+        .expect("read long file");
+    assert_eq!(long.details["truncated"], true);
+    let notice = text(&long)
+        .strip_prefix(&prefix)
+        .expect("preserve the visible file prefix");
+    assert_eq!(
+        notice,
+        "\n\n[file truncated: showing the first 49999 of 50005 bytes; use bash to pipe \
+         `tail -c +50000` on this file into `head -c 50000` and read the next chunk]"
+    );
+}
+
 /// This test binary parses documents in process; the `loop` binary uses a
 /// child (see loop-cli's `document_reader` test).
 fn in_process_reader() {

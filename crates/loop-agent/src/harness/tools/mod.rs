@@ -159,7 +159,17 @@ pub fn create_read_tool(env: Arc<dyn ExecutionEnv>) -> AgentTool {
                     return result;
                 }
                 let text = env.read_text_file(&abs).await.map_err(|e| e.to_string())?;
-                let (text, truncated) = truncate_head(&text, DEFAULT_MAX_BYTES);
+                let total_bytes = text.len();
+                let (mut text, truncated) = truncate_head(&text, DEFAULT_MAX_BYTES);
+                if truncated {
+                    let shown_bytes = text.len();
+                    let next_byte = shown_bytes + 1;
+                    text.push_str(&format!(
+                        "\n\n[file truncated: showing the first {shown_bytes} of {total_bytes} bytes; \
+                         use bash to pipe `tail -c +{next_byte}` on this file into \
+                         `head -c {DEFAULT_MAX_BYTES}` and read the next chunk]"
+                    ));
+                }
                 Ok(AgentToolResult {
                     content: vec![ToolResultContent::Text(TextContent {
                         text,
