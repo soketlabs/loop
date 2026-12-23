@@ -19,18 +19,67 @@ pub struct ShellCaptureResult {
     pub truncated: bool,
 }
 
+fn push_sanitized_str(s: &str, out: &mut String) {
+    if !s
+        .chars()
+        .any(|c| c != '\n' && c != '\t' && c != '\r' && c.is_control())
+    {
+        out.push_str(s);
+        return;
+    }
+    for c in s.chars() {
+        if c == '\n' || c == '\t' || c == '\r' || !c.is_control() {
+            out.push(c);
+        } else {
+            out.push('\u{FFFD}');
+        }
+    }
+}
+
+/// Incrementally decode and sanitize `bytes` into `out`.
+///
+/// When `eof` is `false`, any incomplete UTF-8 sequence at the end of `bytes`
+/// is left unconsumed and its byte length (`0..=3`) is returned so the caller
+/// can prepend those bytes to the next read. When `eof` is `true`, a trailing
+/// incomplete sequence is replaced with `U+FFFD` and `0` is returned.
+pub(crate) fn sanitize_utf8_chunk(mut bytes: &[u8], eof: bool, out: &mut String) -> usize {
+    while !bytes.is_empty() {
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => {
+                push_sanitized_str(valid, out);
+                return 0;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&bytes[..valid_len]) {
+                        push_sanitized_str(valid, out);
+                    }
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        bytes = &bytes[valid_len + bad_len..];
+                    }
+                    None => {
+                        if eof {
+                            out.push('\u{FFFD}');
+                            return 0;
+                        }
+                        return bytes.len() - valid_len;
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
 /// Replace non-utf8 / control-ish binary blobs for display.
 pub fn sanitize_binary_output(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .chars()
-        .map(|c| {
-            if c == '\n' || c == '\t' || c == '\r' || !c.is_control() {
-                c
-            } else {
-                '�'
-            }
-        })
-        .collect()
+    let mut out = String::with_capacity(bytes.len());
+    let _ = sanitize_utf8_chunk(bytes, true, &mut out);
+    out
 }
 
 /// Execute a command, truncate for the model, and spill full output when needed.
@@ -83,6 +132,53 @@ pub async fn execute_shell_with_capture(
         text,
         exit_code: output.exit_code,
         spill_path,
-        truncated: false,
+        truncated: output.truncated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_utf8_chunk_handles_byte_by_byte_multibyte_and_invalid_bytes() {
+        let input: Vec<u8> = [
+            "héllo € 🦀\n\t\r".as_bytes(),
+            &[0x00, 0x07, 0xC2, 0x85, 0xFF],
+            &[0xE0, 0x80],
+            &[0xED, 0xA0, 0x80],
+            &[0xF4, 0x90],
+            &[0xF0, 0x20],
+            &[0xF0, 0x9F, 0xFF],
+            "ok".as_bytes(),
+            &[0xF0, 0x9F],
+        ]
+        .concat();
+
+        let expected: String = String::from_utf8_lossy(&input)
+            .chars()
+            .map(|c| {
+                if c == '\n' || c == '\t' || c == '\r' || !c.is_control() {
+                    c
+                } else {
+                    '\u{FFFD}'
+                }
+            })
+            .collect();
+        assert_eq!(sanitize_binary_output(&input), expected);
+
+        // Feed one byte at a time with a 3-byte carry buffer and verify exact parity.
+        let mut out = String::new();
+        let mut carry = Vec::new();
+        for &b in &input {
+            carry.push(b);
+            let pending = sanitize_utf8_chunk(&carry, false, &mut out);
+            assert!(pending <= 3);
+            let keep_from = carry.len() - pending;
+            carry.drain(..keep_from);
+        }
+        let pending = sanitize_utf8_chunk(&carry, true, &mut out);
+        assert_eq!(pending, 0);
+        assert_eq!(out, expected);
+    }
 }

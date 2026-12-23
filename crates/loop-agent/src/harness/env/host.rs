@@ -14,7 +14,7 @@ use crate::harness::types::{
     ExecutionError, ExecutionErrorCode, FileError, FileErrorCode, FileInfo, FileSystem, Shell,
     ShellExecOptions, ShellOutput,
 };
-use crate::harness::utils::sanitize_binary_output;
+use crate::harness::utils::sanitize_utf8_chunk;
 
 /// Local filesystem + shell execution environment.
 pub struct HostExecutionEnv {
@@ -504,23 +504,27 @@ pub(crate) async fn exec_command(
     let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let mut stdout_task = PipeTask({
-        let combined = Arc::clone(&combined);
-        let stdout_acc = Arc::clone(&stdout_acc);
-        let last_emit = Arc::clone(&last_emit);
-        let on_output = on_output.clone();
-        let cut = Arc::clone(&cut);
+        let sink = StreamSink::new(
+            Arc::clone(&combined),
+            Arc::clone(&stdout_acc),
+            Arc::clone(&last_emit),
+            on_output.clone(),
+            Arc::clone(&cut),
+        );
         tokio::spawn(async move {
-            read_stream(stdout, combined, stdout_acc, last_emit, on_output, cut).await;
+            read_stream(stdout, sink).await;
         })
     });
     let mut stderr_task = PipeTask({
-        let combined = Arc::clone(&combined);
-        let stderr_acc = Arc::clone(&stderr_acc);
-        let last_emit = Arc::clone(&last_emit);
-        let on_output = on_output.clone();
-        let cut = Arc::clone(&cut);
+        let sink = StreamSink::new(
+            Arc::clone(&combined),
+            Arc::clone(&stderr_acc),
+            Arc::clone(&last_emit),
+            on_output.clone(),
+            Arc::clone(&cut),
+        );
         tokio::spawn(async move {
-            read_stream(stderr, combined, stderr_acc, last_emit, on_output, cut).await;
+            read_stream(stderr, sink).await;
         })
     });
 
@@ -605,11 +609,11 @@ pub(crate) async fn exec_command(
     drain(&mut stdout_task, &mut stderr_task).await;
     cleanup?;
 
-    let stdout_text = stdout_acc.lock().await.clone();
-    let stderr_text = stderr_acc.lock().await.clone();
-    let combined_text = combined.lock().await.clone();
+    let stdout_text = std::mem::take(&mut *stdout_acc.lock().await);
+    let stderr_text = std::mem::take(&mut *stderr_acc.lock().await);
 
     if let Some(cb) = &on_output {
+        let combined_text = std::mem::take(&mut *combined.lock().await);
         cb(&combined_text);
     }
 
@@ -630,14 +634,35 @@ impl Drop for PipeTask {
 }
 
 async fn drain(stdout: &mut PipeTask, stderr: &mut PipeTask) {
+    let mut stdout_done = false;
+    let mut stderr_done = false;
     if tokio::time::timeout(Duration::from_millis(250), async {
-        let _ = tokio::join!(&mut stdout.0, &mut stderr.0);
+        let _ = tokio::join!(
+            async {
+                let _ = (&mut stdout.0).await;
+                stdout_done = true;
+            },
+            async {
+                let _ = (&mut stderr.0).await;
+                stderr_done = true;
+            }
+        );
     })
     .await
     .is_err()
     {
-        stdout.0.abort();
-        stderr.0.abort();
+        if !stdout_done {
+            stdout.0.abort();
+        }
+        if !stderr_done {
+            stderr.0.abort();
+        }
+        if !stdout_done {
+            let _ = (&mut stdout.0).await;
+        }
+        if !stderr_done {
+            let _ = (&mut stderr.0).await;
+        }
     }
 }
 
@@ -688,44 +713,116 @@ fn push_capped(acc: &mut String, chunk: &str) -> bool {
     end == chunk.len()
 }
 
-async fn read_stream<R: AsyncReadExt + Unpin>(
-    mut reader: R,
+struct StreamSink {
     combined: Arc<Mutex<String>>,
     stream_acc: Arc<Mutex<String>>,
     last_emit: Arc<Mutex<Instant>>,
     on_output: Option<crate::harness::types::ShellOutputCallback>,
     cut: Arc<std::sync::atomic::AtomicBool>,
-) {
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => {
-                let chunk = sanitize_binary_output(&buf[..n]);
-                {
-                    let mut acc = stream_acc.lock().await;
-                    if !push_capped(&mut acc, &chunk) {
-                        cut.store(true, std::sync::atomic::Ordering::Release);
-                    }
+    stream_full: bool,
+    combined_full: bool,
+}
+
+impl StreamSink {
+    fn new(
+        combined: Arc<Mutex<String>>,
+        stream_acc: Arc<Mutex<String>>,
+        last_emit: Arc<Mutex<Instant>>,
+        on_output: Option<crate::harness::types::ShellOutputCallback>,
+        cut: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        let combined_full = on_output.is_none();
+        Self {
+            combined,
+            stream_acc,
+            last_emit,
+            on_output,
+            cut,
+            stream_full: false,
+            combined_full,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.stream_full && self.combined_full
+    }
+
+    async fn push(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        if !self.stream_full {
+            let mut acc = self.stream_acc.lock().await;
+            if !push_capped(&mut acc, chunk) {
+                self.cut.store(true, std::sync::atomic::Ordering::Release);
+                self.stream_full = true;
+            }
+        }
+        if let Some(cb) = &self.on_output {
+            let (appended, just_filled) = if self.combined_full {
+                (false, false)
+            } else {
+                let mut c = self.combined.lock().await;
+                let prev_len = c.len();
+                let filled = !push_capped(&mut c, chunk) || c.len() >= OUTPUT_CAP;
+                if filled {
+                    self.combined_full = true;
                 }
-                let snapshot = {
-                    let mut c = combined.lock().await;
-                    let _ = push_capped(&mut c, &chunk);
-                    c.clone()
-                };
-                if let Some(cb) = &on_output {
-                    let should_emit = {
-                        let mut last = last_emit.lock().await;
-                        if last.elapsed() >= OUTPUT_EMIT_INTERVAL {
-                            *last = Instant::now();
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if should_emit {
-                        cb(&snapshot);
+                (c.len() > prev_len, filled && prev_len < OUTPUT_CAP)
+            };
+            if appended || just_filled {
+                let should_emit = {
+                    let mut last = self.last_emit.lock().await;
+                    if just_filled || last.elapsed() >= OUTPUT_EMIT_INTERVAL {
+                        *last = Instant::now();
+                        true
+                    } else {
+                        false
                     }
+                };
+                if should_emit {
+                    let snapshot = self.combined.lock().await.clone();
+                    cb(&snapshot);
+                }
+            }
+        }
+    }
+}
+
+async fn read_stream<R: AsyncReadExt + Unpin>(mut reader: R, mut sink: StreamSink) {
+    const READ_CHUNK: usize = 8192;
+    // Extra 3 bytes carry any incomplete UTF-8 sequence across 8 KiB reads.
+    let mut buf = [0u8; READ_CHUNK + 3];
+    let mut pending = 0usize;
+    let mut chunk = String::new();
+    loop {
+        if sink.is_full() {
+            // Keep draining so the child never blocks on a full pipe, without
+            // decoding or locking once both buffers have reached OUTPUT_CAP.
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => continue,
+            }
+        }
+        match reader.read(&mut buf[pending..pending + READ_CHUNK]).await {
+            Ok(0) => {
+                if pending > 0 {
+                    chunk.clear();
+                    let _ = sanitize_utf8_chunk(&buf[..pending], true, &mut chunk);
+                    sink.push(&chunk).await;
+                }
+                break;
+            }
+            Ok(n) => {
+                let total = pending + n;
+                chunk.clear();
+                pending = sanitize_utf8_chunk(&buf[..total], false, &mut chunk);
+                if pending > 0 {
+                    buf.copy_within(total - pending..total, 0);
+                }
+                sink.push(&chunk).await;
+                if sink.is_full() {
+                    pending = 0;
                 }
             }
             Err(_) => break,
