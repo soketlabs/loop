@@ -32,7 +32,7 @@ use loop_protocol::{
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::connection::{codes, Connection, Incoming, PeerRequestId, RpcError};
 use crate::control::{Attachment, RuntimeControl};
@@ -312,6 +312,7 @@ async fn run(
         host.clone(),
     ));
     let mut initialized = false;
+    let mut attaches = JoinSet::new();
     while let Some(message) = incoming.recv().await {
         match message {
             Incoming::Response { id, result } => conn.resolve(id, result).await,
@@ -440,6 +441,7 @@ async fn run(
                     conn.close();
                     break;
                 }
+                let is_attach = method == methods::SESSION_ATTACH && runtime.is_some();
                 let backend = Arc::clone(&backend);
                 let runtime = runtime.clone();
                 let control = control.clone();
@@ -448,7 +450,7 @@ async fn run(
                 // doesn't hold up a `session/cancel`. The connection's
                 // caller is in scope for the backend and the Runtime.
                 let caller = host.caller.clone();
-                tokio::spawn(in_scope(caller, async move {
+                let task = in_scope(caller, async move {
                     handle(
                         backend.as_ref(),
                         runtime.as_deref(),
@@ -459,16 +461,27 @@ async fn run(
                         params,
                     )
                     .await;
-                }));
+                });
+                if is_attach {
+                    while attaches.try_join_next().is_some() {}
+                    attaches.spawn(task);
+                } else {
+                    tokio::spawn(task);
+                }
             }
         }
     }
     forwarder.abort();
     let _ = forwarder.await;
+    conn.close();
+    conn.fail_pending().await;
+    // Wait for any in-flight `session/attach` requests to finish before
+    // calling `disconnected(host.id)`, so a late `attach_*_watching` call
+    // cannot register a watcher after cleanup has already run.
+    while attaches.join_next().await.is_some() {}
     if let Some(runtime) = &runtime {
         runtime.disconnected(host.id).await;
     }
-    conn.fail_pending().await;
 }
 
 async fn handle(
@@ -656,10 +669,15 @@ async fn handle(
                 // The forwarder buffers this Session's live updates from here
                 // until it has sent the replay, then answers the request.
                 let op = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
-                let _ = control.send(Control::Attaching {
-                    key: session.key.clone(),
-                    op,
-                });
+                if control
+                    .send(Control::Attaching {
+                        key: session.key.clone(),
+                        op,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
                 let result = if host.branch_reset.load(Ordering::Acquire) {
                     runtime
                         .attach_snapshot_watching(host.id, &session, after_seq)
