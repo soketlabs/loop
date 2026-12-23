@@ -27,6 +27,16 @@ pub(super) struct BranchView {
 pub(super) const VIEW_LIMIT: usize = 128;
 const VIEW_TTL: Duration = Duration::from_secs(300);
 
+/// Clears `LiveSession::compacting` when `Runtime::compact` finishes, errors
+/// or is cancelled by dropping its future.
+struct CompactingGuard<'a>(&'a LiveSession);
+
+impl Drop for CompactingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.compacting.store(false, Ordering::Release);
+    }
+}
+
 /// A reserved view id. Dropped before it is filled, it frees its slot.
 pub(super) struct ViewSlot<'a> {
     views: &'a Mutex<HashMap<String, BranchView>>,
@@ -354,7 +364,7 @@ impl Runtime {
         let updates = self.transcript(live, &file, busy, public.at_seq).await?;
         let turn_state = if live.escalations.has_pending().await {
             "parked"
-        } else if busy {
+        } else if live.is_busy() {
             "busy"
         } else {
             "idle"
@@ -541,7 +551,7 @@ impl Runtime {
         let live = self.route(&params.session)?;
         let _guard = live.lifecycle.lock().await;
         self.check_tree_live(&live)?;
-        if live.busy.load(Ordering::Acquire) {
+        if live.is_busy() {
             return Err(BackendError::Busy);
         }
         barrier(&live).await?;
@@ -590,24 +600,29 @@ impl Runtime {
     ) -> BackendResult<loop_protocol::CompactionReport> {
         self.check(session, Need::Write).await?;
         let live = self.loaded(session).await?;
-        let head = {
+        let (head, compacting) = {
             let _guard = live.lifecycle.lock().await;
             self.check_tree_live(&live)?;
-            if live.busy.load(Ordering::Acquire) {
+            if live.is_busy() {
                 return Err(BackendError::Busy);
             }
             barrier(&live).await?;
-            live.opened.harness.session_head().await.map_err(failed)?
+            let head = live.opened.harness.session_head().await.map_err(failed)?;
+            self.idle_epoch.fetch_add(1, Ordering::AcqRel);
+            live.compacting.store(true, Ordering::Release);
+            (head, CompactingGuard(&live))
         };
         // The summary is a model call: it runs without the lifecycle lock,
-        // so attach, close and other Session work do not wait for it. The
-        // harness refuses turns meanwhile, and closing cancels it.
+        // so attach, close and other Session work do not wait for it.
+        // `compacting` marks the Session busy for prompts, eviction and idle
+        // shutdown while letting explicit close cancel it immediately.
         let (mut report, write) = live
             .opened
             .native
             .prepare_compaction(session, instructions)
             .await?;
         let _guard = live.lifecycle.lock().await;
+        let _compacting = compacting;
         self.check_tree_live(&live)?;
         if live.busy.load(Ordering::Acquire) {
             return Err(BackendError::Busy);

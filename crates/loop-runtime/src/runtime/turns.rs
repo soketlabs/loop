@@ -35,6 +35,9 @@ impl Runtime {
         if self.stopped.load(Ordering::Acquire) {
             return Err(failed("Runtime stopped"));
         }
+        if live.compacting.load(Ordering::Acquire) {
+            return Err(BackendError::Busy);
+        }
         self.idle_epoch.fetch_add(1, Ordering::AcqRel);
         if !live.busy.load(Ordering::Acquire) {
             self.announce_control(live, None).await?;

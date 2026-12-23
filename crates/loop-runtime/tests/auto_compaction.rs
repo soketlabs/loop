@@ -190,6 +190,13 @@ struct SlowSummary {
 }
 
 async fn runtime_with_slow_summary(dir: &std::path::Path) -> (Arc<Runtime>, SlowSummary) {
+    runtime_with_slow_summary_and_limits(dir, RuntimeLimits::default()).await
+}
+
+async fn runtime_with_slow_summary_and_limits(
+    dir: &std::path::Path,
+    limits: RuntimeLimits,
+) -> (Arc<Runtime>, SlowSummary) {
     use loop_agent::harness::compaction::SUMMARY_SYSTEM_PROMPT;
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -216,7 +223,7 @@ async fn runtime_with_slow_summary(dir: &std::path::Path) -> (Arc<Runtime>, Slow
         opts(dir),
         Arc::new(MemoryEventLog::new()),
         session_store,
-        RuntimeLimits::default(),
+        limits,
     )
     .await
     .unwrap();
@@ -248,13 +255,20 @@ async fn attach_does_not_wait_for_a_slow_compaction() {
     tokio::time::timeout(Duration::from_secs(5), slow.started.notified())
         .await
         .expect("the summary request started");
-    tokio::time::timeout(
+    let attached = tokio::time::timeout(
         Duration::from_secs(2),
         rt.attach_snapshot_watching(1, &session, 0),
     )
     .await
     .expect("attach did not wait for the summary")
     .unwrap();
+    assert_eq!(
+        attached
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.turn_state.as_deref()),
+        Some("busy")
+    );
     let prompt = tokio::time::timeout(
         Duration::from_secs(2),
         rt.prompt(&session, vec![ContentBlock::text("during")]),
@@ -307,6 +321,66 @@ async fn close_during_a_slow_compaction_cancels_it() {
     assert!(!entries.iter().any(is_compaction));
     assert!(store.lease(&session.native_id).await.unwrap().is_none());
     rt.shutdown().await;
+}
+
+/// While `/compact` waits for its summary, the Session is reported busy and
+/// protected from LRU eviction, idle Runtime shutdown, and concurrent prompts
+/// or tree mutations; once compaction finishes, the Session returns to idle.
+#[tokio::test]
+async fn compaction_blocks_eviction_idle_shutdown_and_concurrent_prompts() {
+    use loop_protocol::BackendError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let limits = RuntimeLimits {
+        max_sessions: 1,
+        max_active_turns: 4,
+    };
+    let (rt, slow) = runtime_with_slow_summary_and_limits(dir.path(), limits).await;
+    let session = compactable_session(&rt).await;
+    let (rt2, s2) = (Arc::clone(&rt), session.clone());
+    let compact = tokio::spawn(async move { rt2.compact(&s2, None).await });
+    tokio::time::timeout(Duration::from_secs(5), slow.started.notified())
+        .await
+        .expect("the summary request started");
+
+    assert!(rt.is_busy(&session));
+    assert_eq!(rt.status().busy, 1);
+    assert!(!rt.is_idle().await);
+
+    // Idle auto-shutdown must not stop the Runtime mid-compaction.
+    assert!(!rt.shutdown_if_idle().await);
+
+    // Opening another Session at max_sessions=1 must not evict the compacting Session.
+    let evicted = rt.new_session(SessionSpec::default()).await;
+    assert!(evicted.is_err(), "compacting session must not be evicted");
+
+    // Concurrent prompts and compactions must fail immediately with Busy.
+    let prompt_err = rt
+        .prompt(&session, vec![ContentBlock::text("during")])
+        .await
+        .err();
+    assert!(
+        matches!(prompt_err, Some(BackendError::Busy)),
+        "expected Busy, got {prompt_err:?}"
+    );
+    let compact_err = rt.compact(&session, None).await.err();
+    assert!(
+        matches!(compact_err, Some(BackendError::Busy)),
+        "expected Busy, got {compact_err:?}"
+    );
+
+    slow.release.notify_one();
+    let report = tokio::time::timeout(Duration::from_secs(5), compact)
+        .await
+        .expect("compaction completed")
+        .unwrap()
+        .unwrap();
+    assert!(report.summary.starts_with("SUMMARY"));
+
+    assert!(!rt.is_busy(&session));
+    assert_eq!(rt.status().busy, 0);
+    assert!(rt.is_idle().await);
+    assert!(rt.shutdown_if_idle().await);
 }
 
 /// `session/fork` and `session/clone` of a Session holding a summary
