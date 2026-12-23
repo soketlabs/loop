@@ -37,6 +37,8 @@ stdout carries only the selected format. Notices, warnings and the trace id go t
 
 - **Output limit.** When a response stops at the model's output limit (`max_tokens`) with no tool call, Loop asks the model to continue, up to 3 times per prompt, and prints the joined answer. If the turn still ends at the limit, `stop` is `max_tokens` and the exit code is 1; in `text` format the partial answer goes to stdout, then one `loop: …` line to stderr.
 - **Chat Completions stream error.** An error sent by the provider during streaming ends the turn with exit code 1. The JSON result marks the turn with `stop: "error"` and includes any text already streamed.
+- **Chat Completions content filter.** A `content_filter` finish ends the turn with `stop: "error"` and exit code 1, even if the provider already sent text. The JSON result keeps that text and reports `the response stopped early (content_filter)`. In `text` format, stdout is empty and the diagnostic goes to stderr.
+- **Chat Completions refusal text.** When the provider streams a refusal and finishes with `stop`, Loop prints the explanation as assistant text. A nonblank explanation gives `stop: "end_turn"`, `error: null`, and exit code 0.
 - **No answer.** A turn that ran no tool and ends with an empty message exits 1 with `loop: the agent ended the turn with no text`. A turn that ran tools may end with an empty message and still exits 0.
 
 In `json` and `stream-json` the reason is in the result's `error` field.

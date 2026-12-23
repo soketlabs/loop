@@ -247,6 +247,13 @@ async fn mid_stream_errors_keep_partial_text() {
             None,
             "model stream error: upstream failed",
         ),
+        (
+            chunk(json!({"content":"Hel"}), Some("content_filter"))
+                + &harness::sse(None, &json!({"error": {"message": "upstream failed"}}))
+                + DONE,
+            Some("content_filter"),
+            "model stream error: upstream failed",
+        ),
     ];
     for (body, raw_stop_reason, message) in cases {
         let rig = harness::Rig::sse(&Completions, body);
@@ -261,6 +268,103 @@ async fn mid_stream_errors_keep_partial_text() {
         assert_eq!(run.message.error_message.as_deref(), Some(message));
         assert_eq!(run.text(), "Hel");
     }
+}
+
+async fn run_filtered(body: String, expected_text: &str) -> harness::Run {
+    let rig = harness::Rig::sse(&Completions, body + DONE);
+    let run = rig.run(&Default::default(), Default::default()).await;
+    harness::assert_contract(&run, &rig.model);
+    assert_eq!(run.message.stop_reason, loop_ai::StopReason::Error);
+    assert_eq!(
+        run.message.raw_stop_reason.as_deref(),
+        Some("content_filter")
+    );
+    assert_eq!(
+        run.message.error_message.as_deref(),
+        Some("the response stopped early (content_filter)")
+    );
+    assert_eq!(run.text(), expected_text);
+    run
+}
+
+#[tokio::test]
+async fn content_filter_keeps_partial_text() {
+    run_filtered(
+        text_chunks(&["Partial answer"]) + &chunk(json!({}), Some("content_filter")),
+        "Partial answer",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn content_filter_without_text_reports_the_reason() {
+    run_filtered(chunk(json!({}), Some("content_filter")), "").await;
+}
+
+#[tokio::test]
+async fn refusal_streams_as_text() {
+    let body = chunk(
+        json!({"role":"assistant","content":null,"refusal":"Provider"}),
+        None,
+    ) + &chunk(json!({"refusal":" "}), None)
+        + &chunk(json!({"refusal":"declines this request."}), Some("stop"))
+        + DONE;
+    let rig = harness::Rig::sse(&Completions, body);
+    let run = rig.run(&Default::default(), Default::default()).await;
+    harness::assert_contract(&run, &rig.model);
+    assert_eq!(
+        run.text_deltas(),
+        ["Provider", " ", "declines this request."]
+    );
+    assert_eq!(run.text(), "Provider declines this request.");
+    assert_eq!(run.message.stop_reason, loop_ai::StopReason::Stop);
+    assert_eq!(run.message.raw_stop_reason.as_deref(), Some("stop"));
+    assert_eq!(run.message.error_message, None);
+}
+
+#[tokio::test]
+async fn content_filter_keeps_refusal_on_finish_frame() {
+    run_filtered(
+        chunk(
+            json!({"content":"Partial. ", "refusal":"Declined."}),
+            Some("content_filter"),
+        ),
+        "Partial. Declined.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn content_filter_survives_another_choices_stop() {
+    let choices = json!({"choices": [
+        {"index":0, "delta":{"content":"Partial"}, "finish_reason":"content_filter"},
+        {"index":1, "delta":{}, "finish_reason":"stop"}
+    ]});
+    run_filtered(harness::sse(None, &choices), "Partial").await;
+}
+
+#[tokio::test]
+async fn content_filter_keeps_trailing_usage() {
+    let usage = json!({"choices":[], "usage":{"prompt_tokens":11, "completion_tokens":3}});
+    let run = run_filtered(
+        chunk(json!({}), Some("content_filter")) + &harness::sse(None, &usage),
+        "",
+    )
+    .await;
+    assert_eq!(run.message.usage.input, 11);
+    assert_eq!(run.message.usage.output, 3);
+    assert_eq!(run.message.usage.total_tokens, 14);
+}
+
+#[tokio::test]
+async fn content_filter_explains_incomplete_tool_arguments() {
+    let delta =
+        json!({"tool_calls":[{"index":0,"id":"t","function":{"name":"noop","arguments":"{"}}]});
+    run_filtered(
+        chunk(delta, None) + &chunk(json!({}), Some("content_filter")),
+        "",
+    )
+    .await;
 }
 
 #[tokio::test]
