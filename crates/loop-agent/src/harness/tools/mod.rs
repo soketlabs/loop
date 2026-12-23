@@ -678,6 +678,12 @@ pub fn create_bash_tool_with(
                     text.push_str("\n\n");
                     text.push_str(&note);
                 }
+                if captured.exit_code != 0 {
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&format!("Exit code: {}", captured.exit_code));
+                }
                 Ok(AgentToolResult {
                     content: vec![ToolResultContent::Text(TextContent {
                         text,
