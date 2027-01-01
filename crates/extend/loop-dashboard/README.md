@@ -21,6 +21,9 @@ only. It uses the terminal's alternate screen, so the transcript is untouched wh
 close it. While it is open, turns and Subagents keep running and **Now** stays current.
 History reloads every 5 seconds.
 
+Historical input-token counts include cached reads and cache writes; total tokens are
+input plus output. The Cached tile reports the share of prompt tokens read from cache.
+
 | Key | Action |
 |------|--------|
 | `1`–`6`, `Tab` | switch view |

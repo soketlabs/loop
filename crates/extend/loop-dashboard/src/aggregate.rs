@@ -48,7 +48,7 @@ pub struct Totals {
     pub mcp_calls: u64,
     /// Skills activated for a run or loaded by the model.
     pub skill_uses: u64,
-    /// Input tokens over all LLM calls.
+    /// All prompt tokens over LLM calls, including cache reads and writes.
     pub input_tokens: u64,
     /// Output tokens over all LLM calls.
     pub output_tokens: u64,
@@ -67,7 +67,7 @@ pub struct DayRow {
     pub llm_calls: u64,
     /// Tool executions that day.
     pub tool_calls: u64,
-    /// Input tokens that day.
+    /// All prompt tokens that day, including cache reads and writes.
     pub input_tokens: u64,
     /// Output tokens that day.
     pub output_tokens: u64,
@@ -86,7 +86,7 @@ pub struct ModelRow {
     pub provider: String,
     /// LLM calls to this model.
     pub calls: u64,
-    /// Input tokens over those calls.
+    /// All prompt tokens over those calls, including cache reads and writes.
     pub input_tokens: u64,
     /// Output tokens over those calls.
     pub output_tokens: u64,
@@ -319,14 +319,15 @@ pub(crate) fn summarize_since(
                 }
             }
             "generation" => {
-                let input = span.detail(keys::USAGE_DETAILS, "input") as u64;
-                let output = span.detail(keys::USAGE_DETAILS, "output") as u64;
-                let cache_read = span.detail(keys::USAGE_DETAILS, "cache_read") as u64;
+                let usage = span.token_usage();
+                let input = usage.input;
+                let output = usage.output;
+                let cache_read = usage.cache_read;
                 totals.llm_calls += 1;
                 totals.input_tokens += input;
                 totals.output_tokens += output;
                 totals.cache_read_tokens += cache_read;
-                totals.reasoning_tokens += span.detail(keys::USAGE_DETAILS, "reasoning") as u64;
+                totals.reasoning_tokens += usage.reasoning;
                 day.llm_calls += 1;
                 day.input_tokens += input;
                 day.output_tokens += output;
@@ -558,7 +559,7 @@ mod tests {
         assert_eq!((t.llm_calls, t.tool_calls, t.mcp_calls), (3, 6, 2));
         assert_eq!(
             (t.input_tokens, t.output_tokens, t.cache_read_tokens),
-            (160, 15, 3)
+            (163, 15, 3)
         );
         assert_eq!(summary.hours.iter().sum::<u64>(), 3);
         let day = &summary.days[0];
@@ -615,7 +616,7 @@ mod tests {
         );
         assert_eq!(
             (large.calls, large.input_tokens, large.cache_read_tokens),
-            (2, 150, 2)
+            (2, 152, 2)
         );
         assert_eq!(large.avg_latency_ms, 2000.0);
         assert_eq!(large.p95_latency_ms, 3000.0);
@@ -642,7 +643,7 @@ mod tests {
             (s1.runs, s1.llm_calls, s1.tool_calls, s1.sub_agents_spawned),
             (1, 2, 5, 1)
         );
-        assert_eq!(s1.tokens, 160);
+        assert_eq!(s1.tokens, 162);
         assert_eq!(s1.models, ["m-large"]);
     }
 

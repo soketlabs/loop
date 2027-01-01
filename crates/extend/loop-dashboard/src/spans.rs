@@ -33,6 +33,14 @@ pub struct SpanRecord {
     pub attributes: Map<String, Value>,
 }
 
+/// Token counts in the dashboard's reporting units, not the provider's pricing buckets.
+pub(crate) struct TokenUsage {
+    pub(crate) input: u64,
+    pub(crate) output: u64,
+    pub(crate) cache_read: u64,
+    pub(crate) reasoning: u64,
+}
+
 impl SpanRecord {
     pub(crate) fn attr_str(&self, key: &str) -> Option<&str> {
         self.attributes.get(key).and_then(Value::as_str)
@@ -47,13 +55,35 @@ impl SpanRecord {
         self.attr_str(keys::OBSERVATION_TYPE).unwrap_or("span")
     }
 
-    /// Numbers inside a JSON-object attribute (`usage_details`).
-    pub(crate) fn detail(&self, key: &str, field: &str) -> f64 {
-        json_value(self.attributes.get(key))
-            .as_ref()
-            .and_then(|v| v.get(field))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
+    /// Read token counts once and reconstruct the full prompt, including cached tokens.
+    pub(crate) fn token_usage(&self) -> TokenUsage {
+        let details = json_value(self.attributes.get(keys::USAGE_DETAILS));
+        let count = |field: &str| {
+            details.as_ref().and_then(|v| v.get(field)).map_or(0, |v| {
+                v.as_u64()
+                    .unwrap_or_else(|| v.as_f64().unwrap_or(0.0) as u64)
+            })
+        };
+        let output = count("output");
+        let cache_read = count("cache_read");
+        let logged_input = count("input");
+        let cached_input = cache_read.saturating_add(count("cache_write"));
+        // Both old and current usage logs are v1, but old Chat Completions
+        // included cache reads in input, whereas current providers separate
+        // them. The recorded total works for both forms, including one-hour
+        // writes that are absent from cache_write.
+        let input = count("total")
+            .checked_sub(output)
+            .filter(|&input| input >= logged_input.max(cached_input))
+            // Incomplete records without a usable total can only be
+            // reconstructed from their known (current-format) components.
+            .unwrap_or_else(|| logged_input.saturating_add(cached_input));
+        TokenUsage {
+            input,
+            output,
+            cache_read,
+            reasoning: count("reasoning"),
+        }
     }
 
     /// Time to first token, when the generation recorded it.
