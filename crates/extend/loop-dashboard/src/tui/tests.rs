@@ -507,3 +507,41 @@ fn runtime_rows_align_and_group_token_digits() {
     assert!(table[1].contains("1,234,567"), "{table:#?}");
     assert!(table[1].contains('…'), "{table:#?}");
 }
+
+#[test]
+fn usage_history_shows_full_prompt_and_cache_share() {
+    let dir = tempfile::tempdir().unwrap();
+    for (logged_input, cached, percent) in [
+        (1000, 9000, "90% of input"),
+        (0, 10000, "100% of input"),
+        (10000, 9000, "90% of input"),
+    ] {
+        let record = serde_json::json!({
+            "trace_id": "sample-trace",
+            "name": "generation",
+            "start_time": Utc::now().to_rfc3339(),
+            "attributes": {
+                "langfuse.observation.type": "generation",
+                "langfuse.observation.model.name": "sample-model",
+                "langfuse.observation.metadata.session": "sample-session",
+                "langfuse.observation.usage_details": {
+                    "input": logged_input, "output": 100, "cache_read": cached, "total": 10100,
+                },
+            },
+        });
+        std::fs::write(
+            dir.path().join("loop-fixture-1.jsonl"),
+            format!("{record}\n"),
+        )
+        .unwrap();
+        let mut app = app(crate::summarize_dir(dir.path(), None), Some(live()));
+        assert_shows(&draw(&mut app, 140, 40), &["Tokens today", "10.1K"]);
+        app.set_view(View::Usage);
+        let screen = draw(&mut app, 140, 40);
+        assert_shows(&screen, &["10.1K", "10K in · 100 out", percent]);
+        app.set_view(View::Models);
+        assert_shows(&draw(&mut app, 140, 40), &["sample-model", "10K"]);
+        app.set_view(View::Sessions);
+        assert_shows(&draw(&mut app, 140, 40), &["sample-session", "10.1K"]);
+    }
+}

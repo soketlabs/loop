@@ -48,7 +48,7 @@ pub struct Totals {
     pub mcp_calls: u64,
     /// Skills activated for a run or loaded by the model.
     pub skill_uses: u64,
-    /// Input tokens over all LLM calls.
+    /// All prompt tokens over LLM calls, including cache reads and writes.
     pub input_tokens: u64,
     /// Output tokens over all LLM calls.
     pub output_tokens: u64,
@@ -67,7 +67,7 @@ pub struct DayRow {
     pub llm_calls: u64,
     /// Tool executions that day.
     pub tool_calls: u64,
-    /// Input tokens that day.
+    /// All prompt tokens that day, including cache reads and writes.
     pub input_tokens: u64,
     /// Output tokens that day.
     pub output_tokens: u64,
@@ -86,7 +86,7 @@ pub struct ModelRow {
     pub provider: String,
     /// LLM calls to this model.
     pub calls: u64,
-    /// Input tokens over those calls.
+    /// All prompt tokens over those calls, including cache reads and writes.
     pub input_tokens: u64,
     /// Output tokens over those calls.
     pub output_tokens: u64,
@@ -319,14 +319,15 @@ pub(crate) fn summarize_since(
                 }
             }
             "generation" => {
-                let input = span.detail(keys::USAGE_DETAILS, "input") as u64;
-                let output = span.detail(keys::USAGE_DETAILS, "output") as u64;
-                let cache_read = span.detail(keys::USAGE_DETAILS, "cache_read") as u64;
+                let usage = span.token_usage();
+                let input = usage.input;
+                let output = usage.output;
+                let cache_read = usage.cache_read;
                 totals.llm_calls += 1;
                 totals.input_tokens += input;
                 totals.output_tokens += output;
                 totals.cache_read_tokens += cache_read;
-                totals.reasoning_tokens += span.detail(keys::USAGE_DETAILS, "reasoning") as u64;
+                totals.reasoning_tokens += usage.reasoning;
                 day.llm_calls += 1;
                 day.input_tokens += input;
                 day.output_tokens += output;
@@ -558,7 +559,7 @@ mod tests {
         assert_eq!((t.llm_calls, t.tool_calls, t.mcp_calls), (3, 6, 2));
         assert_eq!(
             (t.input_tokens, t.output_tokens, t.cache_read_tokens),
-            (160, 15, 3)
+            (163, 15, 3)
         );
         assert_eq!(summary.hours.iter().sum::<u64>(), 3);
         let day = &summary.days[0];
@@ -615,7 +616,7 @@ mod tests {
         );
         assert_eq!(
             (large.calls, large.input_tokens, large.cache_read_tokens),
-            (2, 150, 2)
+            (2, 152, 2)
         );
         assert_eq!(large.avg_latency_ms, 2000.0);
         assert_eq!(large.p95_latency_ms, 3000.0);
@@ -642,7 +643,7 @@ mod tests {
             (s1.runs, s1.llm_calls, s1.tool_calls, s1.sub_agents_spawned),
             (1, 2, 5, 1)
         );
-        assert_eq!(s1.tokens, 160);
+        assert_eq!(s1.tokens, 162);
         assert_eq!(s1.models, ["m-large"]);
     }
 
@@ -805,5 +806,234 @@ mod tests {
         std::fs::remove_file(&a).unwrap();
         assert_eq!(cache.refresh(dir.path()), 0);
         assert_eq!(cache.summarize(None, Utc::now()).totals.llm_calls, 2);
+    }
+    fn assert_usage_counts(details: Value, input: u64, output: u64, cached: u64, reasoning: u64) {
+        let dir = tempfile::tempdir().unwrap();
+        // Both forms are accepted by the log reader: a JSON object, and the
+        // JSON string emitted by the telemetry recorder.
+        for usage in [details.clone(), json!(details.to_string())] {
+            let record = json!({
+                "trace_id": "ordinary-trace",
+                "name": "generation",
+                "start_time": Utc::now().to_rfc3339(),
+                "attributes": {
+                    keys::OBSERVATION_TYPE: "generation",
+                    keys::MODEL_NAME: "sample",
+                    keys::GEN_AI_SYSTEM: "example",
+                    meta("session"): "ordinary-session",
+                    keys::USAGE_DETAILS: usage,
+                },
+            });
+            std::fs::write(
+                dir.path().join("loop-fixture-1.jsonl"),
+                format!("{record}\n"),
+            )
+            .unwrap();
+            let summary = summarize_dir(dir.path(), None);
+            assert_eq!(
+                (
+                    summary.files,
+                    summary.skipped_lines,
+                    summary.totals.llm_calls
+                ),
+                (1, 0, 1)
+            );
+            let t = &summary.totals;
+            assert_eq!(
+                (
+                    t.input_tokens,
+                    t.output_tokens,
+                    t.cache_read_tokens,
+                    t.reasoning_tokens
+                ),
+                (input, output, cached, reasoning),
+                "{details}"
+            );
+            let day = &summary.days[0];
+            assert_eq!((day.input_tokens, day.output_tokens), (input, output));
+            let model = &summary.models[0];
+            assert_eq!(
+                (
+                    model.input_tokens,
+                    model.output_tokens,
+                    model.cache_read_tokens
+                ),
+                (input, output, cached)
+            );
+            assert_eq!(summary.sessions[0].tokens, input + output);
+        }
+    }
+
+    #[test]
+    fn cached_prompt_tokens_contribute_to_history() {
+        for (uncached, cached) in [(5000, 5000), (1000, 9000), (0, 10000)] {
+            assert_usage_counts(
+                json!({"input": uncached, "output": 100, "cache_read": cached, "cache_write": 0, "total": 10100}),
+                10000,
+                100,
+                cached,
+                0,
+            );
+        }
+    }
+
+    #[test]
+    fn cache_creation_and_long_lifetime_writes_contribute_to_history() {
+        // The telemetry recorder's `cache_write` omits one-hour writes, but
+        // the normalized total includes them.
+        for (cached, writes, long_writes) in [(0, 9000, 0), (0, 5000, 4000), (8000, 500, 500)] {
+            assert_eq!(1000 + cached + writes + long_writes, 10000);
+            assert_usage_counts(
+                json!({"input": 1000, "output": 100, "cache_read": cached, "cache_write": writes, "total": 10100}),
+                10000,
+                100,
+                cached,
+                0,
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_inclusive_input_does_not_count_cache_reads_twice() {
+        // The original usage dashboard and current versions both write v1
+        // spans. Older Chat Completions usage.input included cache reads.
+        for cached in [5000, 9000, 10000] {
+            assert_usage_counts(
+                json!({"input": 10000, "output": 100, "cache_read": cached, "total": 10100}),
+                10000,
+                100,
+                cached,
+                0,
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_legacy_and_current_spans_share_one_model_total() {
+        let mut old = generation("old", "sample", 0, 100.0);
+        old.attributes.insert(
+            keys::USAGE_DETAILS.into(),
+            json!({"input": 10000, "output": 100, "cache_read": 9000, "total": 10100}),
+        );
+        let mut new = generation("new", "sample", 0, 100.0);
+        new.attributes.insert(
+            keys::USAGE_DETAILS.into(),
+            json!({"input": 1000, "output": 100, "cache_read": 9000, "total": 10100}),
+        );
+        for record in [&mut old, &mut new] {
+            record
+                .attributes
+                .insert(meta("session"), json!("one-session"));
+        }
+        let summary = summarize(&[old, new], Utc::now());
+        assert_eq!(
+            (
+                summary.totals.input_tokens,
+                summary.totals.output_tokens,
+                summary.totals.cache_read_tokens
+            ),
+            (20000, 200, 18000)
+        );
+        assert_eq!(summary.models.len(), 1);
+        assert_eq!(summary.models[0].input_tokens, 20000);
+        assert_eq!(summary.sessions[0].tokens, 20200);
+    }
+
+    #[test]
+    fn reasoning_is_already_part_of_output() {
+        assert_usage_counts(
+            json!({"input": 1000, "cache_read": 9000, "output": 100, "reasoning": 60, "total": 10100}),
+            10000,
+            100,
+            9000,
+            60,
+        );
+    }
+
+    #[test]
+    fn component_counts_fallback_for_old_or_incomplete_usage_details() {
+        for details in [
+            json!({"input": 1000, "cache_read": 8000, "cache_write": 1000, "output": 100}),
+            json!({"input": 1000, "cache_read": 8000, "cache_write": 1000, "output": 100, "total": 0}),
+            json!({"input": 1000, "cache_read": 8000, "cache_write": 1000, "output": 100, "total": 100}),
+        ] {
+            assert_usage_counts(details, 10000, 100, 8000, 0);
+        }
+    }
+
+    #[test]
+    fn uncached_and_output_only_usage_keeps_existing_totals() {
+        for (i, o, details) in [
+            (
+                10000,
+                100,
+                json!({"input": 10000, "output": 100, "total": 10100}),
+            ),
+            (10000, 100, json!({"input": 10000, "output": 100})),
+            (0, 100, json!({"input": 0, "output": 100, "total": 100})),
+            (0, 0, json!({})),
+        ] {
+            assert_usage_counts(details, i, o, 0, 0);
+        }
+    }
+
+    #[test]
+    fn mixed_model_and_session_totals_include_cached_input() {
+        let with_usage = |trace: &str, session: &str, model: &str, usage: Value| {
+            let mut record = generation(trace, model, 0, 500.0);
+            record.attributes.insert(keys::USAGE_DETAILS.into(), usage);
+            record.attributes.insert(meta("session"), json!(session));
+            record
+        };
+        let summary = summarize(
+            &[
+                with_usage(
+                    "t1",
+                    "one",
+                    "cached-model",
+                    json!({"input": 1000, "cache_read": 9000, "output": 100, "total": 10100}),
+                ),
+                with_usage(
+                    "t2",
+                    "two",
+                    "plain-model",
+                    json!({"input": 1500, "output": 100, "total": 1600}),
+                ),
+            ],
+            Utc::now(),
+        );
+        assert_eq!(
+            (summary.totals.input_tokens, summary.totals.output_tokens),
+            (11500, 200)
+        );
+        let day = &summary.days[0];
+        assert_eq!((day.input_tokens, day.output_tokens), (11500, 200));
+        let model = summary
+            .models
+            .iter()
+            .find(|m| m.model == "cached-model")
+            .unwrap();
+        assert_eq!((model.input_tokens, model.output_tokens), (10000, 100));
+        assert_eq!(
+            summary
+                .models
+                .iter()
+                .map(|m| m.input_tokens + m.output_tokens)
+                .sum::<u64>(),
+            11700
+        );
+        assert_eq!(
+            summary.sessions.iter().map(|s| s.tokens).sum::<u64>(),
+            11700
+        );
+        assert_eq!(
+            summary
+                .sessions
+                .iter()
+                .find(|s| s.session_id == "one")
+                .unwrap()
+                .tokens,
+            10100
+        );
     }
 }
