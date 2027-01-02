@@ -240,7 +240,19 @@ from start(); wrap the previous return value in SandboxInfo::enabled().
 - **Rebase on `upstream/main`.** Do not merge `main` into your branch.
 - **Describe the PR:** what changed, why, how you tested it (including OS and sandbox mode, if relevant), and any performance or security impact. Link the issue (`Fixes #123`).
 - **Update docs** (crate `README.md`, `--help` text, and the docs site if user-facing) in the same PR as the behavior change.
+- **Maintainers** open two PRs for each change: one into `dev`, then one from the same branch into `staging`. `main` takes only `staging`. See [Releasing](../docs/releasing.md#branches).
 - A maintainer approval is required to merge. Changes to `harness/sandbox/`, `harness/env/`, `tool_approval.rs`, credential handling, or `install.sh` need review from a maintainer familiar with that area.
+
+### Pull requests from forks
+
+Open your PR into `main`, as this guide says. Our release flow does not merge a PR into `main` directly: all changes go through the `dev` and `staging` branches. This is what happens to your PR:
+
+1. A maintainer reviews it. The `Flow guard` check on it is red. That is expected for a PR from a fork, and it is not a defect in your PR.
+2. A maintainer copies your commits, unchanged, to a branch `contrib/pr-<number>` in this repository. If more work is necessary, the maintainer adds commits after yours.
+3. That branch goes through `dev` and `staging` with merge commits.
+4. When `staging` merges into `main`, GitHub marks your PR as merged.
+
+**You keep the credit.** Your commits keep their author, their sign-off and their IDs. They are on your profile and in the contributor list of the repository, and the release notes name you. Maintainers do not squash, rebase or amend your commits. If a squash occurs by mistake, the maintainer keeps you as the author or adds a `Co-authored-by:` line, and closes your PR with a link to the commit.
 
 ### PR checklist
 

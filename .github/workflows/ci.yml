@@ -3,17 +3,19 @@ name: CI
 # What runs where, and why: docs/ci.md. Linux and macOS only.
 
 on:
-  # Pushes to staging run no CI, so staging stays easy to push to.
-  # PRs into staging and main still run it.
+  # A PR into dev runs the fast gate only (see `full` in the Changes job).
+  # A push to dev, staging or main, and a PR into staging or main, run
+  # everything. The run after a merge into dev does not block anyone, but a
+  # red run tells the team that dev is broken.
   push:
-    branches: [main]
+    branches: [main, dev, staging]
   pull_request:
-    branches: [main, staging]
+    branches: [main, staging, dev]
   merge_group:
   workflow_dispatch:
 
-# A new push to a PR cancels that PR's older run. Runs on main always
-# finish, so each merge is fully validated.
+# A new push to a PR cancels that PR's older run. Runs on main, dev and
+# staging always finish, so each merge is fully validated.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -40,6 +42,8 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      full: ${{ steps.filter.outputs.full }}
+      test_matrix: ${{ steps.filter.outputs.test_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,9 +56,23 @@ jobs:
         id: filter
         env:
           EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
           rust=true
+          # A PR into dev gets the fast gate: fmt, ShellCheck, the default
+          # clippy run and the Linux tests. The macOS tests and the other
+          # feature sets run after the merge and on the PR into staging.
+          full=true
+          linux='{"os":"ubuntu-latest","scope":""}'
+          macos='{"os":"macos-latest","scope":"--workspace --exclude loop-ai --exclude loop-orchestration --exclude loop-protocol --exclude loop-acp --exclude loop-dashboard"}'
+          test_matrix="{\"include\":[$linux,$macos]}"
+          if [ "$EVENT" = "pull_request" ] && [ "$BASE_REF" = "dev" ]; then
+            full=false
+            test_matrix="{\"include\":[$linux]}"
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+          echo "test_matrix=$test_matrix" >> "$GITHUB_OUTPUT"
           if [ "$EVENT" = "pull_request" ]; then
             # An empty or failed diff keeps everything on.
             files="$(git diff --name-only HEAD^1 HEAD || true)"
@@ -108,22 +126,27 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # The steps below are skipped in the fast gate of a PR into dev.
       - name: clippy (without telemetry)
+        if: needs.changes.outputs.full == 'true'
         run: cargo clippy -p loop-cli --no-default-features --all-targets --locked -- -D warnings
 
       - name: clippy (without the usage view)
+        if: needs.changes.outputs.full == 'true'
         run: cargo clippy -p loop-cli --no-default-features --features telemetry --all-targets --locked -- -D warnings
 
       # loop-agent is also built alone, with no default features, by
       # embedders. Code behind the sqlite, proxy and web features must stay
       # out of the always-on paths.
       - name: clippy (loop-agent without default features)
+        if: needs.changes.outputs.full == 'true'
         run: cargo clippy -p loop-agent --no-default-features --all-targets --locked -- -D warnings
 
       # `orchestration` is off by default, so the default clippy run never
       # compiles the code behind it. loop-cli/orchestration turns it on in
       # loop-agent and loop-runtime too.
       - name: clippy (with orchestration)
+        if: needs.changes.outputs.full == 'true'
         run: cargo clippy -p loop-agent -p loop-runtime -p loop-cli --features loop-cli/orchestration --all-targets --locked -- -D warnings
 
   # Default features. On macOS only the crates with OS-specific code run:
@@ -131,7 +154,8 @@ jobs:
   # more. loop-ai, loop-orchestration, loop-protocol, loop-acp and
   # loop-dashboard have no cfg(target_os)/cfg(unix) code and no process
   # calls, so Linux covers them. A new crate is tested on macOS until it is
-  # added to the exclude list.
+  # added to the exclude list. The matrix comes from the Changes job, which
+  # leaves macOS out for a PR into dev.
   test:
     name: Test (${{ matrix.os }})
     needs: changes
@@ -140,12 +164,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            scope: ""
-          - os: macos-latest
-            scope: "--workspace --exclude loop-ai --exclude loop-orchestration --exclude loop-protocol --exclude loop-acp --exclude loop-dashboard"
+      matrix: ${{ fromJSON(needs.changes.outputs.test_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -178,7 +197,7 @@ jobs:
   test-features:
     name: Test (ubuntu-latest, feature sets)
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -204,13 +223,39 @@ jobs:
       - name: Test (with orchestration)
         run: cargo test -p loop-agent -p loop-runtime -p loop-cli --features loop-cli/orchestration --locked
 
+  # Refuses a PR that breaks the branch flow: only staging or hotfix/* into
+  # main, and no dev commits into staging. The rules and the messages are in
+  # the script. It reads branch names and commit IDs only. The script comes
+  # from the merge commit of the PR, so a PR can change it; such a PR still
+  # needs a review to merge.
+  flow-guard:
+    name: Flow guard
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # All branches and the full history: the guard compares the PR
+          # with main, staging and dev.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the flow
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: .github/scripts/flow-guard.sh
+
   # The one check to require in branch protection. It passes when every job
   # passed or was skipped (a docs-only PR), and fails when one failed or was
   # cancelled.
   ci-ok:
     name: CI gate
     if: always()
-    needs: [changes, lint, test, test-features]
+    needs: [changes, lint, test, test-features, flow-guard]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

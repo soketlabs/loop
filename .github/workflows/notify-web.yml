@@ -1,0 +1,52 @@
+name: Notify loop-web
+
+# Tells the web repository that dev or staging moved. Its image workflow then
+# builds the branch of the same name with the new tip of this branch, so the
+# two repositories stay together with no manual step.
+#
+# Setup (the workflow does nothing until LOOP_WEB_REPO is set):
+#   vars.LOOP_WEB_REPO           name of the web repository, without the owner
+#   vars.FLOW_APP_CLIENT_ID      client ID of a GitHub App installed on it,
+#                                with the permission "Contents: read and write"
+#                                (GitHub requires it for repository_dispatch)
+#   secrets.FLOW_APP_PRIVATE_KEY private key of that App
+
+on:
+  push:
+    branches: [dev, staging]
+
+permissions: {}
+
+concurrency:
+  group: notify-web-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  notify:
+    name: Notify (${{ github.ref_name }})
+    if: vars.LOOP_WEB_REPO != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The token can reach only the web repository.
+      - name: App token
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.FLOW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.FLOW_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ vars.LOOP_WEB_REPO }}
+
+      - name: Send the event
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TARGET: ${{ github.repository_owner }}/${{ vars.LOOP_WEB_REPO }}
+          BRANCH: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          gh api "repos/$TARGET/dispatches" \
+            -f event_type=loop-branch-moved \
+            -f "client_payload[branch]=$BRANCH" \
+            -f "client_payload[sha]=$SHA"
+          echo "Sent loop-branch-moved for $BRANCH (${SHA::7})." >> "$GITHUB_STEP_SUMMARY"

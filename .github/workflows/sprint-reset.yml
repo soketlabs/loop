@@ -1,0 +1,105 @@
+name: Sprint reset
+
+# Sets dev or staging back to main. A person starts it at the start of a
+# sprint, once for each branch. main is the reference and is never reset.
+#
+#   dev      all commits that are only on dev are discarded. That is the
+#            purpose: features that are not ready stay on their own branches.
+#   staging  refused if staging has commits that main does not have, so no
+#            release work is lost. Merge staging into main first.
+#
+# If the branch does not exist, the run makes it from main.
+#
+# Token: a ruleset that forbids force pushes needs an actor that can bypass
+# it. Set vars.FLOW_APP_CLIENT_ID and secrets.FLOW_APP_PRIVATE_KEY (a GitHub
+# App with "Contents: read and write", in the bypass list of the ruleset).
+# Without them the run uses GITHUB_TOKEN, which works only where no ruleset
+# blocks the push, and whose pushes start no other workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch to set back to main
+        type: choice
+        options: [dev, staging]
+        required: true
+      confirm:
+        description: Type the branch name again to confirm
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sprint-reset
+  cancel-in-progress: false
+
+jobs:
+  reset:
+    name: Reset ${{ inputs.branch }} to main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BRANCH: ${{ inputs.branch }}
+      CONFIRM: ${{ inputs.confirm }}
+    steps:
+      - name: Check the request
+        run: |
+          set -euo pipefail
+          case "$BRANCH" in
+            dev | staging) ;;
+            *) echo "::error::Only dev or staging can be reset."; exit 1 ;;
+          esac
+          if [ "$CONFIRM" != "$BRANCH" ]; then
+            echo "::error::The confirmation '$CONFIRM' is not the branch name '$BRANCH'."
+            exit 1
+          fi
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Start this workflow from main, not from $GITHUB_REF_NAME."
+            exit 1
+          fi
+
+      - name: App token
+        id: app
+        if: vars.FLOW_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.FLOW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.FLOW_APP_PRIVATE_KEY }}
+
+      # The push below needs the token, so the checkout keeps it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token || github.token }}
+
+      - name: Reset
+        run: |
+          set -euo pipefail
+          main_sha="$(git rev-parse origin/main)"
+          if old_sha="$(git rev-parse -q --verify "refs/remotes/origin/$BRANCH")"; then
+            if [ "$old_sha" = "$main_sha" ]; then
+              echo "$BRANCH is already at main (${main_sha::9}). Nothing to do." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            lost="$(git rev-list --count "origin/main..origin/$BRANCH")"
+            if [ "$BRANCH" = staging ] && [ "$lost" != 0 ]; then
+              echo "::error::staging has $lost commit(s) that main does not have. Merge staging into main first, or revert them."
+              git log --oneline "origin/main..origin/staging" | head -n 50
+              exit 1
+            fi
+            # The lease refuses the push if someone moved the branch after
+            # the checkout.
+            git push --force-with-lease="refs/heads/$BRANCH:$old_sha" origin "$main_sha:refs/heads/$BRANCH"
+            {
+              echo "Reset \`$BRANCH\` to main."
+              echo
+              echo "- Before: \`$old_sha\` ($lost commit(s) that main does not have)"
+              echo "- Now: \`$main_sha\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            git push origin "$main_sha:refs/heads/$BRANCH"
+            echo "Made \`$BRANCH\` from main at \`$main_sha\`." >> "$GITHUB_STEP_SUMMARY"
+          fi

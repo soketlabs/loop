@@ -7,8 +7,10 @@ workflow has a Windows job or step.
 
 | Workflow | File | Runs on | Does |
 |----------|------|---------|------|
-| CI | `.github/workflows/ci.yml` | push to `main`; PR into `main` or `staging`; merge queue; manual | Format, lint, tests |
+| CI | `.github/workflows/ci.yml` | push to `main`, `dev` or `staging`; PR into `main`, `staging` or `dev`; merge queue; manual | Format, lint, tests, flow guard |
 | Release | `.github/workflows/release.yml` | tag `v*.*.*`; manual | Builds, signs, publishes. See [Releasing](releasing.md) |
+| Notify loop-web | `.github/workflows/notify-web.yml` | push to `dev` or `staging` | Tells the web repository that the branch moved |
+| Sprint reset | `.github/workflows/sprint-reset.yml` | manual | Sets `dev` or `staging` back to `main`. See [Releasing](releasing.md) |
 
 The desktop app is developed in a separate repository and has its own CI.
 
@@ -21,6 +23,7 @@ The desktop app is developed in a separate repository and has its own CI.
 | `Test (ubuntu-latest)` | Linux | `cargo test --locked` (default members), `bash -n install.sh` |
 | `Test (macos-latest)` | macOS | `cargo test` for the crates that have OS-specific code (see below), `bash -n install.sh` |
 | `Test (ubuntu-latest, feature sets)` | Linux | Tests without telemetry, and tests with `orchestration` |
+| `Flow guard` | Linux | On a PR only. Refuses a PR that breaks the branch flow (`.github/scripts/flow-guard.sh`) |
 | `CI gate` | Linux | Passes when all jobs passed or were skipped. **Require this one check.** |
 
 All jobs run in parallel. There is no separate `cargo build` step: `cargo test`
@@ -28,16 +31,25 @@ builds the same binaries.
 
 ### Which jobs run
 
-- Push to `main`, merge queue, manual run: all jobs.
-- Push to `staging`: no CI, so `staging` stays easy to push to. A PR into
-  `staging` or `main` runs CI.
+- Push to `main`, `dev` or `staging`, merge queue, manual run: all jobs.
+- PR into `dev`: the fast gate. It runs `cargo fmt`, ShellCheck, the
+  workspace clippy run and the Linux tests. It does not run the macOS tests,
+  the other clippy feature sets or the feature-set tests. Many developers
+  merge into `dev`, so this gate must be fast.
+- After a merge into `dev`, the push runs all jobs. This run blocks nobody,
+  but a red run means that `dev` is broken: correct it before more merges.
+- PR into `staging` or `main`: all jobs.
+- PR: `Flow guard` checks the branch names and the commits.
+  - Into `main`: only `staging` or `hotfix/*`, and not from a fork.
+  - Into `staging`: not `dev`, and no commit that was made on `dev`.
+  - Into `dev`: no limit.
 - PR: `Changes` looks at the files.
   - Only docs (`docs/`, root and `.github/` Markdown files, `resources/`,
     `LICENSE`, issue templates): the Rust jobs are skipped. The gate still
     passes, because skipped jobs count as passed.
   - Anything else: all jobs.
-- A new push to a PR cancels the older run of that PR. Runs on `main` are
-  never cancelled.
+- A new push to a PR cancels the older run of that PR. Runs on `main`, `dev`
+  and `staging` are never cancelled.
 
 ### Why these feature sets
 
