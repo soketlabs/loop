@@ -603,7 +603,8 @@ impl MessageBuilder {
             && self
                 .tool_args
                 .values()
-                .any(|raw| serde_json::from_str::<Value>(raw).is_err())
+                // No arguments at all is `{}`, as in `close`.
+                .any(|raw| !raw.trim().is_empty() && serde_json::from_str::<Value>(raw).is_err())
         {
             reason = StopReason::Error;
             self.partial.error_message = Some("incomplete tool arguments".into());

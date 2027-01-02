@@ -253,3 +253,26 @@ fn blocks<'a>(body: &'a Value, role: &'a str, kind: &'a str) -> impl Iterator<It
 }
 
 crate::conformance_suite!(Anthropic);
+
+#[tokio::test]
+async fn streams_a_tool_call_without_arguments() {
+    // A tool with no input streams one empty `input_json_delta`.
+    let body = start()
+        + &block_start(
+            0,
+            json!({"type": "tool_use", "id": "toolu_1", "name": "ls", "input": {}}),
+        )
+        + &delta(0, json!({"type": "input_json_delta", "partial_json": ""}))
+        + &block_stop(0)
+        + &end("tool_use", 5);
+    let rig = harness::Rig::sse(&Anthropic, body);
+    let run = rig
+        .run(
+            &loop_ai::Context::default(),
+            loop_ai::SimpleStreamOptions::default(),
+        )
+        .await;
+    assert_eq!(run.message.error_message, None);
+    assert_eq!(run.message.stop_reason, loop_ai::StopReason::ToolUse);
+    assert_eq!(run.tool_calls()[0].arguments, json!({}));
+}
